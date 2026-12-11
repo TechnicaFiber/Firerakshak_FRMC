@@ -1,4 +1,5 @@
 using System;
+using System.Net;
 
 namespace FireRakshak.FRMC.Managers.DtsManager;
 
@@ -371,5 +372,197 @@ public static class DtsCommandBuilder
         return command;
     }
 
-    // TODO: Add methods for other DTS commands: 0x13, 0x50, 0x51
+    /// <summary>
+    /// Builds the command to set DFB laser pulse current (internal command 0x03 -> 0xDE).
+    /// Frame format (17 bytes):
+    /// Bytes 0-1: 0xCC 0x55
+    /// Bytes 2-5: 0x00 0x00 0x00 0x0B (11 bytes from ADR to SUM)
+    /// Byte 6: 0xFF (ADR)
+    /// Byte 7: 0x03 (CMD internal)
+    /// Bytes 8-9: 0xAA 0x55 (Inner header)
+    /// Byte 10: 0x05 (Inner length)
+    /// Byte 11: 0xFF (Inner ADR)
+    /// Byte 12: 0xDE (Inner CMD DFB laser current register)
+    /// Bytes 13-14: Laser current raw value (Big-Endian, e.g. 200 = 0x00C8)
+    /// Byte 15: Inner checksum
+    /// Byte 16: Outer checksum
+    /// </summary>
+    /// <param name="laserCurrentMa">Laser current in milliamps (mA).</param>
+    /// <returns>17-byte command frame.</returns>
+    public static byte[] BuildSetLaserCurrentCommand(double laserCurrentMa)
+    {
+        ushort laserIop = (ushort)laserCurrentMa;
+        byte laserIopHigh = (byte)(laserIop >> 8);
+        byte laserIopLow = (byte)(laserIop & 0xFF);
+
+        var command = new byte[17];
+        command[0] = 0xCC; // FLAG1
+        command[1] = 0x55; // FLAG1
+        command[2] = 0x00; // LEN
+        command[3] = 0x00;
+        command[4] = 0x00;
+        command[5] = 0x0B; // LEN (11 bytes from ADR to SUM)
+        command[6] = 0xFF; // ADR
+        command[7] = 0x03; // CMD (internal command)
+        command[8] = 0xAA; // FLAG3 (inner header)
+        command[9] = 0x55; // FLAG3 (inner header)
+        command[10] = 0x05; // Inner length
+        command[11] = 0xFF; // Inner address
+        command[12] = 0xDE; // Inner CMD (DFB laser current)
+        command[13] = laserIopHigh;
+        command[14] = laserIopLow;
+
+        // Calculate inner checksum
+        command[15] = (byte)(command[8] + command[9] + command[10] +
+                             command[11] + command[12] + command[13] + command[14]);
+
+        // Calculate outer checksum
+        command[16] = CalculateChecksum(command, 16);
+
+        return command;
+    }
+
+    /// <summary>
+    /// Builds the command to set APD bias voltage (internal command 0x03 -> 0xDD).
+    /// Frame format (17 bytes):
+    /// Bytes 0-1: 0xCC 0x55
+    /// Bytes 2-5: 0x00 0x00 0x00 0x0B (11 bytes from ADR to SUM)
+    /// Byte 6: 0xFF (ADR)
+    /// Byte 7: 0x03 (CMD internal)
+    /// Bytes 8-9: 0xAA 0x55 (Inner header)
+    /// Byte 10: 0x05 (Inner length)
+    /// Byte 11: 0xFF (Inner ADR)
+    /// Byte 12: 0xDD (Inner CMD APD bias voltage register)
+    /// Bytes 13-14: APD voltage raw value
+    /// Byte 15: Inner checksum
+    /// Byte 16: Outer checksum
+    /// </summary>
+    /// <param name="biasVoltage">Bias voltage in volts (V).</param>
+    /// <returns>17-byte command frame.</returns>
+    public static byte[] BuildSetBiasVoltageCommand(double biasVoltage)
+    {
+        // APD bias is scaled in hardware as centivolts or millivolts
+        ushort rawBias = (ushort)(biasVoltage * 100);
+        if (biasVoltage * 1000 <= 65535)
+        {
+            rawBias = (ushort)(biasVoltage * 1000);
+        }
+        byte biasHigh = (byte)(rawBias >> 8);
+        byte biasLow = (byte)(rawBias & 0xFF);
+
+        var command = new byte[17];
+        command[0] = 0xCC; // FLAG1
+        command[1] = 0x55; // FLAG1
+        command[2] = 0x00; // LEN
+        command[3] = 0x00;
+        command[4] = 0x00;
+        command[5] = 0x0B; // LEN
+        command[6] = 0xFF; // ADR
+        command[7] = 0x03; // CMD (internal command)
+        command[8] = 0xAA; // FLAG3
+        command[9] = 0x55; // FLAG3
+        command[10] = 0x05; // Inner length
+        command[11] = 0xFF; // Inner address
+        command[12] = 0xDD; // Inner CMD (Overall parameters / Bias)
+        command[13] = biasHigh;
+        command[14] = biasLow;
+
+        // Calculate inner checksum
+        command[15] = (byte)(command[8] + command[9] + command[10] +
+                             command[11] + command[12] + command[13] + command[14]);
+
+        // Calculate outer checksum
+        command[16] = CalculateChecksum(command, 16);
+
+        return command;
+    }
+
+    /// <summary>
+    /// Builds the command to read DTS IP and MAC address (CMD 0x51).
+    /// Frame format (9 bytes): CC 55 00 00 00 03 FF 51 SUM
+    /// </summary>
+    /// <returns>The 9-byte command frame.</returns>
+    public static byte[] BuildReadNetworkParametersCommand()
+    {
+        // Exact Wireshark Frame 14: CC 55 00 00 00 03 FF 51 74
+        return new byte[] { 0xCC, 0x55, 0x00, 0x00, 0x00, 0x03, 0xFF, 0x51, 0x74 };
+    }
+
+    /// <summary>
+    /// Builds the command to read DTS device info, versions, and serial number (CMD 0x52).
+    /// Exact Wireshark Frame 17 (9 bytes): CC 55 00 00 00 03 FF 52 75
+    /// </summary>
+    /// <returns>The 9-byte command frame.</returns>
+    public static byte[] BuildReadDeviceInfoCommand()
+    {
+        return new byte[] { 0xCC, 0x55, 0x00, 0x00, 0x00, 0x03, 0xFF, 0x52, 0x75 };
+    }
+
+    /// <summary>
+    /// Builds the command to write DTS network parameters (IP and MAC address) using CMD 0x50.
+    /// Format (19 bytes): CC 55 00 00 00 0D FF 50 [IP: 4 bytes] [MAC: 6 bytes] [SUM: 1 byte]
+    /// MAC payload layout: [FirstMac (1B)] [Gateway IP (4B)] [Table (1B)]
+    /// </summary>
+    /// <param name="newIp">Target IP address for the DTS device.</param>
+    /// <param name="gateway">Target Gateway IP address.</param>
+    /// <param name="firstMac">First MAC hex byte (e.g. "B4").</param>
+    /// <param name="table">DTS mode table index (1-8, defaults to 2).</param>
+    /// <returns>The 19-byte command frame.</returns>
+    public static byte[] BuildSetNetworkParametersCommand(string newIp, string gateway, string firstMac = "B4", int table = 2)
+    {
+        if (!IPAddress.TryParse(newIp, out var ipAddr))
+        {
+            throw new ArgumentException("Invalid DTS IP address", nameof(newIp));
+        }
+
+        if (!IPAddress.TryParse(gateway, out var gwAddr))
+        {
+            throw new ArgumentException("Invalid Gateway IP address", nameof(gateway));
+        }
+
+        byte[] ipBytes = ipAddr.GetAddressBytes();
+        byte[] gwBytes = gwAddr.GetAddressBytes();
+
+        byte parsedFirstMac = 0xB4;
+        if (!string.IsNullOrWhiteSpace(firstMac) &&
+            byte.TryParse(firstMac.Trim(), System.Globalization.NumberStyles.HexNumber, null, out var bFm))
+        {
+            parsedFirstMac = bFm;
+        }
+
+        byte tableByte = (byte)(0xC0 | (table & 0x0F));
+
+        var command = new byte[19];
+        command[0] = 0xCC; // FLAG1
+        command[1] = 0x55; // FLAG1
+        command[2] = 0x00; // LEN
+        command[3] = 0x00; // LEN
+        command[4] = 0x00; // LEN
+        command[5] = 0x0D; // Declared length 13
+        command[6] = 0xFF; // ADR (Broadcast)
+        command[7] = 0x50; // CMD (Set Network Parameters)
+        command[8] = ipBytes[0];
+        command[9] = ipBytes[1];
+        command[10] = ipBytes[2];
+        command[11] = ipBytes[3];
+        command[12] = parsedFirstMac;
+        command[13] = gwBytes[0];
+        command[14] = gwBytes[1];
+        command[15] = gwBytes[2];
+        command[16] = gwBytes[3];
+        command[17] = tableByte;
+        command[18] = CalculateChecksum(command, 18);
+
+        return command;
+    }
+
+    /// <summary>
+    /// Builds the command to restart/reboot the DTS hardware module (CMD 0x13).
+    /// Format (10 bytes): CC 55 00 00 00 04 FF 13 03 3A
+    /// </summary>
+    /// <returns>The 10-byte command frame.</returns>
+    public static byte[] BuildRestartModuleCommand()
+    {
+        return new byte[] { 0xCC, 0x55, 0x00, 0x00, 0x00, 0x04, 0xFF, 0x13, 0x03, 0x3A };
+    }
 }

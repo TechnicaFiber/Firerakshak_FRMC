@@ -10,7 +10,7 @@
 
     <!-- Preprocessor Macro: Uncomment to build for WSS (Secure), comment out to build for WS (Unsecure) -->
     <DefineConstants>$(DefineConstants);USE_SECURE</DefineConstants>
-	 
+	
   </PropertyGroup>
 
   <ItemGroup>
@@ -26,6 +26,9 @@
 
   <ItemGroup>
     <None Update="Scripts\setup_ip.sh">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Update="Scripts\discover_dts.sh">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
   </ItemGroup>

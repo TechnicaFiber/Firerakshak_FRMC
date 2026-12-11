@@ -440,7 +440,32 @@ public class SystemHealthManager : ISystemHealthManager, IDisposable
     {
         _logger.LogInformation("System health parameters updated.");
 
+        // Preserve CPU/Memory usage
+        health.CpuUsage = _currentHealth.CpuUsage;
+        health.MemoryUsage = _currentHealth.MemoryUsage;
+        health.MemoryUsedGB = _currentHealth.MemoryUsedGB;
+        health.MemoryTotalGB = _currentHealth.MemoryTotalGB;
+
         _currentHealth = health;
+
+        if (!health.DtsResponsive)
+        {
+            _lastDtsCommunication = DateTime.MinValue;
+            _ = RaiseFaultAsync(
+                SystemHealthFaultType.DtsCommunicationLost,
+                _dtsCommunicationTimeoutSeconds + 1,
+                _dtsCommunicationTimeoutSeconds,
+                "DTS communication lost",
+                "DTS health parameters reported unresponsive");
+        }
+        else
+        {
+            _lastDtsCommunication = DateTime.UtcNow;
+            if (_activeFaults.ContainsKey(SystemHealthFaultType.DtsCommunicationLost))
+            {
+                await ClearFaultAsync(SystemHealthFaultType.DtsCommunicationLost);
+            }
+        }
 
         // Refresh the payload with all current values including CPU/memory
         RefreshHealthPayload();
@@ -456,17 +481,52 @@ public class SystemHealthManager : ISystemHealthManager, IDisposable
     {
         _logger.LogDebug("Health parameter {Parameter} changed to {Value}", ev.Parameter, ev.Value);
 
-        // Any health parameter received means DTS communication is working
+        if (ev.Parameter == Core.Enums.HealthParameter.DtsResponsive)
+        {
+            await HandleDtsResponsiveChangedAsync((bool)ev.Value, ev.Timestamp);
+            return;
+        }
+
+        // Any actual health parameter received from DTS hardware means DTS communication is working
         await MarkDtsAsResponsiveAsync();
 
+        ApplyHealthParameter(ev);
+
+        _currentHealth.LastCheck = ev.Timestamp;
+
+        // Refresh JSON payload
+        RefreshHealthPayload();
+    }
+
+    private async Task HandleDtsResponsiveChangedAsync(bool isResponsive, DateTime timestamp)
+    {
+        _currentHealth.DtsResponsive = isResponsive;
+        _currentHealth.LastCheck = timestamp;
+
+        if (isResponsive)
+        {
+            await MarkDtsAsResponsiveAsync();
+        }
+        else
+        {
+            _lastDtsCommunication = DateTime.MinValue;
+            _ = RaiseFaultAsync(
+                SystemHealthFaultType.DtsCommunicationLost,
+                _dtsCommunicationTimeoutSeconds + 1,
+                _dtsCommunicationTimeoutSeconds,
+                "DTS communication lost",
+                "DTS is offline or unreachable.");
+        }
+
+        RefreshHealthPayload();
+    }
+
+    private void ApplyHealthParameter(HealthParameterChangedEvent ev)
+    {
         switch (ev.Parameter)
         {
             case Core.Enums.HealthParameter.LampStatus:
                 _currentHealth.LampStatus = (bool)ev.Value;
-                break;
-
-            case Core.Enums.HealthParameter.DtsResponsive:
-                _currentHealth.DtsResponsive = (bool)ev.Value;
                 break;
 
             case Core.Enums.HealthParameter.ModuleTemperature:
@@ -478,47 +538,34 @@ public class SystemHealthManager : ISystemHealthManager, IDisposable
                 break;
 
             case Core.Enums.HealthParameter.LaserCurrent:
-                {
-                    double laserCurrent = Convert.ToDouble(ev.Value);
-                    _currentHealth.LaserCurrent = laserCurrent;
-
-                    
-                    _currentHealth.LampStatus = laserCurrent > 0;
-
-                    break;
-                }
-
-
-
-
+                double laserCurrent = Convert.ToDouble(ev.Value);
+                _currentHealth.LaserCurrent = laserCurrent;
+                _currentHealth.LampStatus = laserCurrent > 0;
+                break;
 
             case Core.Enums.HealthParameter.PumpCurrent:
-                {
-                    double pumpCurrent = Convert.ToDouble(ev.Value);
-                    _currentHealth.PumpCurrent = pumpCurrent;
-
-                    // Raise or clear LaserOff fault based on pump current
-                    if (pumpCurrent <= 0)
-                    {
-                        _ = RaiseFaultAsync(
-                            SystemHealthFaultType.LaserOff,
-                            pumpCurrent,
-                            0,
-                            "Laser is OFF (pump current = 0)",
-                            "Pump current must be > 0 for laser to be active");
-                    }
-                    else if (_activeFaults.ContainsKey(SystemHealthFaultType.LaserOff))
-                    {
-                        _ = ClearFaultAsync(SystemHealthFaultType.LaserOff);
-                    }
-                    break;
-                }
+                HandlePumpCurrentHealth(Convert.ToDouble(ev.Value));
+                break;
         }
+    }
 
-        _currentHealth.LastCheck = ev.Timestamp;
+    private void HandlePumpCurrentHealth(double pumpCurrent)
+    {
+        _currentHealth.PumpCurrent = pumpCurrent;
 
-        // Refresh JSON payload
-        RefreshHealthPayload();
+        if (pumpCurrent <= 0)
+        {
+            _ = RaiseFaultAsync(
+                SystemHealthFaultType.LaserOff,
+                pumpCurrent,
+                0,
+                "Laser is OFF (pump current = 0)",
+                "Pump current must be > 0 for laser to be active");
+        }
+        else if (_activeFaults.ContainsKey(SystemHealthFaultType.LaserOff))
+        {
+            _ = ClearFaultAsync(SystemHealthFaultType.LaserOff);
+        }
     }
 
     /// <summary>

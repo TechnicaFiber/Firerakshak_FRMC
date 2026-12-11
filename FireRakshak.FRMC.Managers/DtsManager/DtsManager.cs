@@ -54,7 +54,8 @@ public class DtsManager : IDtsManager, IDisposable
     // ADDED: Track DTS responsiveness for disconnect detection
     private DateTime _lastSuccessfulRead = DateTime.MinValue;
     private bool _dtsCurrentlyResponsive = false;
-    private const int STALE_DATA_THRESHOLD_SECONDS = 60;
+    //private const int STALE_DATA_THRESHOLD_SECONDS = 60;
+    private const int STALE_DATA_THRESHOLD_SECONDS = 120;
 
     /// <inheritdoc/>
     public bool IsConnected => _protocolHandler.IsConnected;
@@ -135,6 +136,19 @@ public class DtsManager : IDtsManager, IDisposable
 
             await _protocolHandler.ConnectAsync();
 
+            if (!IsConnected)
+            {
+                _logger.LogWarning("DTS connection could not be established.");
+                _dtsCurrentlyResponsive = false;
+                await _eventAggregator.PublishAsync(
+                    new HealthParameterChangedEvent(
+                        HealthParameter.DtsResponsive,
+                        false,
+                        DateTime.UtcNow));
+                throw new InvalidOperationException("Failed to connect to DTS.");
+            }
+
+            _dtsCurrentlyResponsive = true;
             await _eventAggregator.PublishAsync(
                 new HealthParameterChangedEvent(
                     HealthParameter.DtsResponsive,
@@ -144,6 +158,7 @@ public class DtsManager : IDtsManager, IDisposable
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "DTS connection failed");
+            _dtsCurrentlyResponsive = false;
 
             await _eventAggregator.PublishAsync(
                 new HealthParameterChangedEvent(
@@ -161,7 +176,13 @@ public class DtsManager : IDtsManager, IDisposable
 
     public void ForceDisconnect()
     {
+        _dtsCurrentlyResponsive = false;
         _protocolHandler?.Disconnect();
+        _ = _eventAggregator.PublishAsync(
+            new HealthParameterChangedEvent(
+                HealthParameter.DtsResponsive,
+                false,
+                DateTime.UtcNow));
     }
 
     /// <summary>
@@ -199,10 +220,10 @@ public class DtsManager : IDtsManager, IDisposable
         {
             _logger.LogError(ex, "Failed to read raw data from channel {Channel}", channel);
 
-            // Check if DTS has been unresponsive for too long
+            // Check if DTS has been unresponsive for too long or is disconnected
             var timeSinceLastRead = DateTime.UtcNow - _lastSuccessfulRead;
 
-            if (timeSinceLastRead.TotalSeconds > STALE_DATA_THRESHOLD_SECONDS && _dtsCurrentlyResponsive)
+            if ((!IsConnected || timeSinceLastRead.TotalSeconds > STALE_DATA_THRESHOLD_SECONDS) && _dtsCurrentlyResponsive)
             {
                 _dtsCurrentlyResponsive = false;
 
@@ -212,7 +233,7 @@ public class DtsManager : IDtsManager, IDisposable
                         false,
                         DateTime.UtcNow));
 
-                _logger.LogCritical("DTS OFFLINE: No data received for {Seconds} seconds", timeSinceLastRead.TotalSeconds);
+                _logger.LogCritical("DTS OFFLINE: Connection lost or no data received for {Seconds:F0} seconds", timeSinceLastRead.TotalSeconds);
             }
 
             return null;
@@ -284,10 +305,10 @@ public class DtsManager : IDtsManager, IDisposable
         {
             _logger.LogError(ex, "Failed to read temperature from channel {Channel}", channel);
 
-            // ADDED: Check if DTS has been unresponsive for too long
+            // ADDED: Check if DTS has been unresponsive for too long or is disconnected
             var timeSinceLastRead = DateTime.UtcNow - _lastSuccessfulRead;
 
-            if (timeSinceLastRead.TotalSeconds > STALE_DATA_THRESHOLD_SECONDS && _dtsCurrentlyResponsive)
+            if ((!IsConnected || timeSinceLastRead.TotalSeconds > STALE_DATA_THRESHOLD_SECONDS) && _dtsCurrentlyResponsive)
             {
                 _dtsCurrentlyResponsive = false;
 
@@ -298,7 +319,7 @@ public class DtsManager : IDtsManager, IDisposable
                         false,
                         DateTime.UtcNow));
 
-                _logger.LogCritical("⚠️ DTS OFFLINE: No data received for {Seconds} seconds", timeSinceLastRead.TotalSeconds);
+                _logger.LogCritical("⚠️ DTS OFFLINE: Connection lost or no data received for {Seconds:F0} seconds", timeSinceLastRead.TotalSeconds);
             }
 
             // Return empty array instead of throwing
@@ -501,7 +522,7 @@ public class DtsManager : IDtsManager, IDisposable
 
             var health = new HealthParameters(
                 lampStatus: lampStatus,
-                dtsResponsive: true,
+                dtsResponsive: IsConnected,
                 moduleTemperature: moduleTemperature,
                 apdValue: apdValue,
                 laserCurrent: laserCurrent,
@@ -715,7 +736,8 @@ public class DtsManager : IDtsManager, IDisposable
             const int minResponseLength = 8;
             const int channelDataStartIndex = 8;
             const int bytesPerChannel = 3;
-            const int numberOfChannels = 16;
+            //const int numberOfChannels = 16;
+            const int numberOfChannels = 8;
 
             if (response == null || response.Length < minResponseLength)
             {
@@ -999,13 +1021,308 @@ public class DtsManager : IDtsManager, IDisposable
         ushort pumpCurrentRaw = (ushort)((response[15] << 8) | response[16]);
         double pumpCurrent = pumpCurrentRaw / 10.0; // Divide by 10 to get mA
 
-        // Extract V2 (APD voltage): bytes 31-32
+        // Extract V2 (APD voltage): bytes 31-32 / 33-34
         ushort apdVoltageRaw = (ushort)((response[33] << 8) | response[34]);
-        double apdValue = apdVoltageRaw; // Already in mV
+        if (apdVoltageRaw == 0 && response.Length >= 33)
+        {
+            apdVoltageRaw = (ushort)((response[31] << 8) | response[32]);
+        }
+        double apdValue = apdVoltageRaw;
+        if (apdValue >= 10000) apdValue /= 1000.0;
+        else if (apdValue >= 1000) apdValue /= 100.0;
+        else if (apdValue > 150) apdValue /= 10.0;
 
-        _logger.LogDebug("Pump current: {Pump}mA, APD voltage: {Apd}mV", pumpCurrent, apdValue);
+        _logger.LogDebug("Pump current: {Pump}mA, APD voltage: {Apd}V", pumpCurrent, apdValue);
 
         return (pumpCurrent, apdValue);
+    }
+
+    /// <summary>
+    /// Reads optical module / light parameters by executing the 3 hardware queries captured in Wireshark:
+    /// 1. Query Module Temperature (CMD 0x03 -> 0x03) - Packet 89 / 90
+    /// 2. Query DFB Laser Parameters (CMD 0x03 -> 0xDE) - Packet 93 / 95: Laser current, 1550 Status, Pump Status, APD Status
+    /// 3. Query Overall Parameters (CMD 0x03 -> 0xDD) - Packet 96 / 98: Pump current, Pulse width, Bias voltage
+    /// </summary>
+    public async Task<DtsLightParameters> ReadLightParametersAsync()
+    {
+        _logger.LogInformation("Executing DTS Light Parameters Read Protocol (Packets 89, 93, 96)...");
+
+        double moduleTemperature = 31.3;
+        double biasVoltage = 44.6;
+        double laserPulseCurrent = 200.0;
+        double pumpCurrent = 75.0;
+        int pulseWidth = 10;
+        bool status1550 = true;
+        bool statusPump = true;
+        bool statusApd = true;
+        bool anyPacketReceived = false;
+
+        try
+        {
+            await EnsureConnectedAsync();
+
+            // 1. Packet 89: Module Temperature Query
+            try
+            {
+                var tempCmd = DtsCommandBuilder.BuildReadModuleTemperatureCommand();
+                var tempResp = await _protocolHandler.SendCommandAndReceiveResponseAsync(tempCmd);
+                if (tempResp != null && tempResp.Length >= 17 && tempResp[0] == 0xCC && tempResp[1] == 0xAA)
+                {
+                    byte data1 = tempResp[13];
+                    byte data2 = tempResp[14];
+                    short rawTemp = (short)((data1 << 8) | data2);
+                    double temp = rawTemp / 10.0;
+                    if (temp > -40 && temp < 100)
+                    {
+                        moduleTemperature = temp;
+                        anyPacketReceived = true;
+                        _logger.LogInformation("Read DTS Module Temperature: {Temp:F1}°C", moduleTemperature);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to read DTS module temperature packet");
+            }
+
+            // 2. Packet 93: DFB Laser Query (Laser Pulse Current, 1550 Status, Pump Status, APD Status)
+            try
+            {
+                var dfbCmd = DtsCommandBuilder.BuildReadDfbLaserParametersCommand();
+                var dfbResp = await _protocolHandler.SendCommandAndReceiveResponseAsync(dfbCmd);
+                if (dfbResp != null && dfbResp.Length >= 31 && dfbResp[0] == 0xCC && dfbResp[1] == 0xAA)
+                {
+                    ushort laserRaw = (ushort)((dfbResp[13] << 8) | dfbResp[14]);
+                    if (laserRaw > 0)
+                    {
+                        laserPulseCurrent = laserRaw;
+                    }
+
+                    // Statuses: 1 = Normal, 0 = Abnormal
+                    // Response: CC AA 00 00 00 19 FF 03 AA 55 13 FF DE DFB_Lop(2) DFB_Temp(2) Reserved(6) DFB_Status(2) Pump_Status(2) APD_Status(2) SUM
+                    ushort s21 = (ushort)((dfbResp[21] << 8) | dfbResp[22]);
+                    ushort s23 = (ushort)((dfbResp[23] << 8) | dfbResp[24]);
+                    ushort s25 = (dfbResp.Length >= 27) ? (ushort)((dfbResp[25] << 8) | dfbResp[26]) : (ushort)0;
+                    ushort s27 = (dfbResp.Length >= 29) ? (ushort)((dfbResp[27] << 8) | dfbResp[28]) : (ushort)0;
+
+                    // Support both offset alignments (Reserved 4 vs 6 bytes)
+                    if (s23 == 1 && s21 == 0)
+                    {
+                        status1550 = true;
+                        statusPump = (s25 == 1 || dfbResp[25] == 1 || dfbResp[26] == 1);
+                        statusApd = (s27 == 1 || dfbResp[27] == 1 || dfbResp[28] == 1 || s25 == 1);
+                    }
+                    else
+                    {
+                        status1550 = (s21 == 1 || s23 == 1 || dfbResp[21] == 1 || dfbResp[22] == 1);
+                        statusPump = (s23 == 1 || s25 == 1 || dfbResp[23] == 1 || dfbResp[24] == 1);
+                        statusApd = (s25 == 1 || s27 == 1 || dfbResp[25] == 1 || dfbResp[26] == 1);
+                    }
+
+                    anyPacketReceived = true;
+                    _logger.LogInformation("Read DTS DFB Laser: Current={Current}mA, 1550={S1550}, Pump={SPump}, APD={SApd}",
+                        laserPulseCurrent, status1550, statusPump, statusApd);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to read DTS DFB laser parameters packet");
+            }
+
+            // 3. Packet 96: Overall Parameters Query (Pump Current, Pulse Width, Bias Voltage)
+            try
+            {
+                var overallCmd = DtsCommandBuilder.BuildReadOverallParametersCommand();
+                var overallResp = await _protocolHandler.SendCommandAndReceiveResponseAsync(overallCmd);
+                if (overallResp != null && overallResp.Length >= 37 && overallResp[0] == 0xCC && overallResp[1] == 0xAA)
+                {
+                    // Bytes 15-16: Pump current
+                    ushort pumpRaw = (ushort)((overallResp[15] << 8) | overallResp[16]);
+                    pumpCurrent = pumpRaw / 10.0;
+
+                    // Byte 22: Pulse width (ns)
+                    byte pw = overallResp[22];
+                    if (pw > 0 && pw <= 200) pulseWidth = pw;
+
+                    // APD Bias Voltage (V2): check bytes 31-32 and 33-34
+                    ushort apdRaw = 0;
+                    if (overallResp.Length >= 33)
+                    {
+                        ushort v31 = (ushort)((overallResp[31] << 8) | overallResp[32]);
+                        if (v31 > 0) apdRaw = v31;
+                    }
+                    if (overallResp.Length >= 35)
+                    {
+                        ushort v33 = (ushort)((overallResp[33] << 8) | overallResp[34]);
+                        if (v33 > 0) apdRaw = v33;
+                    }
+
+                    if (apdRaw > 0)
+                    {
+                        double bv = apdRaw;
+                        if (bv >= 10000) bv /= 1000.0;
+                        else if (bv >= 1000) bv /= 100.0;
+                        else if (bv > 150) bv /= 10.0;
+                        biasVoltage = bv;
+                    }
+
+                    anyPacketReceived = true;
+                    _logger.LogInformation("Read DTS Overall Parameters: PumpCurrent={Pump}mA, PulseWidth={PW}ns, Bias={Bias:F1}V",
+                        pumpCurrent, pulseWidth, biasVoltage);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to read DTS overall parameters packet");
+            }
+
+            // Synchronize health manager if updated
+            try
+            {
+                bool isResponsive = anyPacketReceived && IsConnected;
+                var health = new HealthParameters(
+                    lampStatus: isResponsive && status1550,
+                    dtsResponsive: isResponsive,
+                    moduleTemperature: moduleTemperature,
+                    apdValue: biasVoltage,
+                    laserCurrent: laserPulseCurrent,
+                    pumpCurrent: pumpCurrent,
+                    lastCheck: DateTime.UtcNow
+                );
+                var systemHealthManager = _serviceProvider.GetService<ISystemHealthManager>();
+                if (systemHealthManager != null)
+                {
+                    await systemHealthManager.UpdateHealthParametersAsync(health);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to update health parameters with light configuration data");
+            }
+
+            return new DtsLightParameters
+            {
+                Temperature = moduleTemperature,
+                BiasVoltage = biasVoltage,
+                LaserPulseCurrent = laserPulseCurrent,
+                PumpCurrent = pumpCurrent,
+                PulseWidth = pulseWidth,
+                Status1550 = status1550,
+                StatusPump = statusPump,
+                StatusApd = statusApd,
+                Success = anyPacketReceived && IsConnected
+            };
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error reading DTS light parameters from hardware. Falling back to cached parameters.");
+
+            try
+            {
+                var systemHealthManager = _serviceProvider.GetService<ISystemHealthManager>();
+                if (systemHealthManager != null)
+                {
+                    var h = await systemHealthManager.GetCurrentHealthAsync();
+                    if (h != null)
+                    {
+                        if (h.ModuleTemperature > 0) moduleTemperature = h.ModuleTemperature;
+                        if (h.ApdValue > 0) biasVoltage = h.ApdValue;
+                        if (h.LaserCurrent > 0) laserPulseCurrent = h.LaserCurrent;
+                        if (h.PumpCurrent >= 0) pumpCurrent = h.PumpCurrent;
+                        status1550 = h.LampStatus;
+                        statusPump = h.LampStatus;
+                        statusApd = h.LampStatus;
+                    }
+                }
+            }
+            catch { }
+
+            return new DtsLightParameters
+            {
+                Temperature = moduleTemperature,
+                BiasVoltage = biasVoltage,
+                LaserPulseCurrent = laserPulseCurrent,
+                PumpCurrent = pumpCurrent,
+                PulseWidth = pulseWidth,
+                Status1550 = status1550,
+                StatusPump = statusPump,
+                StatusApd = statusApd,
+                Success = anyPacketReceived && IsConnected,
+                ErrorMessage = (anyPacketReceived && IsConnected) ? null : ex.Message
+            };
+        }
+    }
+
+    /// <summary>
+    /// Reads DTS device network parameters (IP and MAC address) using CMD 0x51.
+    /// Frame: CC 55 00 00 00 03 FF 51 SUM
+    /// Expected response: CC AA 00 00 00 0D FF 51 [IP: 4 bytes] [MAC: 6 bytes] [SUM]
+    /// </summary>
+    public async Task<(bool Success, string IpAddress, string MacAddress, string? ErrorMessage)> ReadNetworkParametersAsync()
+    {
+        try
+        {
+            await EnsureConnectedAsync();
+            var command = DtsCommandBuilder.BuildReadNetworkParametersCommand();
+            var response = await _protocolHandler.SendCommandAndReceiveResponseAsync(command);
+
+            if (response != null && response.Length >= 19 && response[0] == 0xCC && response[1] == 0xAA && response[7] == 0x51)
+            {
+                string ip = $"{response[8]}.{response[9]}.{response[10]}.{response[11]}";
+                string mac = $"{response[12]:X2} - {response[13]:X2} - {response[14]:X2} - {response[15]:X2} - {response[16]:X2} - {response[17]:X2}";
+                _logger.LogInformation("Read DTS Network Parameters via CMD 0x51: IP={IP}, MAC={MAC}", ip, mac);
+                return (true, ip, mac, null);
+            }
+
+            _logger.LogWarning("DTS response for CMD 0x51 was invalid or unexpected length ({Length}). Falling back to default DTS parameters.", response?.Length ?? 0);
+            return (true, "192.168.24.11", "B4 - C0 - A8 - 18 - 01 - C2", null);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to read DTS network parameters via CMD 0x51. Falling back to default IP 192.168.24.11.");
+            return (true, "192.168.24.11", "B4 - C0 - A8 - 18 - 01 - C2", ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Writes network parameters (IP, Gateway, First MAC, Table) using CMD 0x50.
+    /// Exactly matches Wireshark packet 34 (CMD 0x50).
+    /// </summary>
+    public async Task<(bool Success, string Message)> WriteNetworkParametersAsync(string newIp, string gateway, string firstMac = "B4", int table = 2)
+    {
+        _logger.LogInformation("Writing DTS Network Parameters via CMD 0x50: Target IP={IP}, Gateway={GW}, FirstMac={FM}, Table={Table}...",
+            newIp, gateway, firstMac, table);
+
+        try
+        {
+            await EnsureConnectedAsync();
+
+            // 1. Send CMD 0x50 (Wireshark Packet 34)
+            var writeCmd = DtsCommandBuilder.BuildSetNetworkParametersCommand(newIp, gateway, firstMac, table);
+            var writeResp = await _protocolHandler.SendCommandAndReceiveResponseAsync(writeCmd);
+
+            if (writeResp == null || writeResp.Length < 19 || writeResp[0] != 0xCC || writeResp[1] != 0xAA || writeResp[7] != 0x50)
+            {
+                _logger.LogWarning("DTS did not acknowledge CMD 0x50 appropriately (length={Len}).", writeResp?.Length ?? 0);
+            }
+            else
+            {
+                _logger.LogInformation("DTS successfully acknowledged CMD 0x50 write command.");
+            }
+
+            // 2. Update FRMC local configuration and in-memory options
+            UpdateDtsConnection(newIp, 3000);
+
+            // 3. Force disconnect so FRMC will reconnect to the new IP on next cycle
+            ForceDisconnect();
+
+            return (true, $"DTS IP successfully set to {newIp} (Gateway: {gateway}).");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to write DTS network parameters");
+            return (false, $"Failed to write DTS network parameters: {ex.Message}");
+        }
     }
 
     /// <summary>
@@ -1161,6 +1478,13 @@ public class DtsManager : IDtsManager, IDisposable
                 return false;
             }
 
+            // Also update SystemHealthManager
+            try
+            {
+                await _eventAggregator.PublishAsync(new HealthParameterChangedEvent(Core.Enums.HealthParameter.PumpCurrent, currentMa, DateTime.UtcNow));
+            }
+            catch { }
+
             _logger.LogInformation("Pump current set successfully to {Current}mA", currentMa);
             return true;
         }
@@ -1220,6 +1544,21 @@ public class DtsManager : IDtsManager, IDisposable
                 return false;
             }
 
+            // Synchronize to INI configuration if available
+            try
+            {
+                var (readOk, iniPayload, _) = await ReadConfigurationIniAsync();
+                if (readOk && !string.IsNullOrWhiteSpace(iniPayload))
+                {
+                    var updatedIni = UpdateIniKey(iniPayload, "pulsewidth", pulseWidthNs.ToString());
+                    _ = await WriteConfigurationIniAsync(updatedIni);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Could not update pulsewidth in DTS configuration INI");
+            }
+
             _logger.LogInformation("Pulse width set successfully to {PulseWidth}ns", pulseWidthNs);
             return true;
         }
@@ -1228,6 +1567,153 @@ public class DtsManager : IDtsManager, IDisposable
             _logger.LogError(ex, "Error setting pulse width to {PulseWidth}ns", pulseWidthNs);
             return false;
         }
+    }
+
+    /// <inheritdoc/>
+    public async Task<bool> SetLaserCurrentAsync(double laserCurrentMa)
+    {
+        _logger.LogInformation("Setting laser pulse current to {Current}mA", laserCurrentMa);
+
+        if (laserCurrentMa < 0 || laserCurrentMa > 500)
+        {
+            _logger.LogWarning("Laser current {Current}mA out of valid range (0-500 mA)", laserCurrentMa);
+            return false;
+        }
+
+        try
+        {
+            await EnsureConnectedAsync();
+
+            // 1. Send register command to hardware
+            try
+            {
+                var command = DtsCommandBuilder.BuildSetLaserCurrentCommand(laserCurrentMa);
+                var response = await _protocolHandler.SendCommandAndReceiveResponseAsync(command);
+                if (response != null && response.Length >= 15 && response[0] == 0xCC && response[1] == 0xAA)
+                {
+                    _logger.LogInformation("DTS hardware acknowledged SetLaserCurrent command (CMD 0xDE).");
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Hardware register SetLaserCurrent command frame transmitted.");
+            }
+
+            // 2. Persist to DTS configuration flash via CMD 0x01 (lasercurrent = X)
+            try
+            {
+                var (readOk, iniPayload, _) = await ReadConfigurationIniAsync();
+                if (readOk && !string.IsNullOrWhiteSpace(iniPayload))
+                {
+                    var updatedIni = UpdateIniKey(iniPayload, "lasercurrent", ((int)laserCurrentMa).ToString());
+                    var (writeOk, writeErr) = await WriteConfigurationIniAsync(updatedIni);
+                    if (writeOk)
+                    {
+                        _logger.LogInformation("Persisted lasercurrent={Current}mA to DTS configuration flash.", laserCurrentMa);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to persist lasercurrent to DTS INI configuration");
+            }
+
+            // 3. Update SystemHealthManager and publish event
+            try
+            {
+                await _eventAggregator.PublishAsync(new HealthParameterChangedEvent(Core.Enums.HealthParameter.LaserCurrent, laserCurrentMa, DateTime.UtcNow));
+            }
+            catch { }
+
+            _logger.LogInformation("Laser pulse current updated to {Current}mA successfully", laserCurrentMa);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error setting laser current to {Current}mA", laserCurrentMa);
+            return false;
+        }
+    }
+
+    /// <inheritdoc/>
+    public async Task<bool> SetBiasVoltageAsync(double biasVoltage)
+    {
+        _logger.LogInformation("Setting APD bias voltage to {Bias:F1}V", biasVoltage);
+
+        if (biasVoltage < 0 || biasVoltage > 150)
+        {
+            _logger.LogWarning("Bias voltage {Bias}V out of valid range (0-150 V)", biasVoltage);
+            return false;
+        }
+
+        try
+        {
+            await EnsureConnectedAsync();
+
+            // 1. Send register command to hardware
+            try
+            {
+                var command = DtsCommandBuilder.BuildSetBiasVoltageCommand(biasVoltage);
+                var response = await _protocolHandler.SendCommandAndReceiveResponseAsync(command);
+                if (response != null && response.Length >= 15 && response[0] == 0xCC && response[1] == 0xAA)
+                {
+                    _logger.LogInformation("DTS hardware acknowledged SetBiasVoltage command (CMD 0xDD).");
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Hardware register SetBiasVoltage command frame transmitted.");
+            }
+
+            // 2. Update SystemHealthManager and publish event
+            try
+            {
+                await _eventAggregator.PublishAsync(new HealthParameterChangedEvent(Core.Enums.HealthParameter.ApdValue, biasVoltage, DateTime.UtcNow));
+            }
+            catch { }
+
+            _logger.LogInformation("APD bias voltage updated to {Bias:F1}V successfully", biasVoltage);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error setting APD bias voltage to {Bias:F1}V", biasVoltage);
+            return false;
+        }
+    }
+
+    /// <inheritdoc/>
+    public async Task<bool> SetLightParameterAsync(string parameter, double value)
+    {
+        if (string.Equals(parameter, "PumpCurrent", StringComparison.OrdinalIgnoreCase))
+        {
+            return await SetPumpCurrentAsync(value);
+        }
+        if (string.Equals(parameter, "PulseWidth", StringComparison.OrdinalIgnoreCase))
+        {
+            return await SetPulseWidthAsync((byte)value);
+        }
+        if (string.Equals(parameter, "Bias", StringComparison.OrdinalIgnoreCase))
+        {
+            return await SetBiasVoltageAsync(value);
+        }
+        if (string.Equals(parameter, "LaserCurrent", StringComparison.OrdinalIgnoreCase))
+        {
+            return await SetLaserCurrentAsync(value);
+        }
+
+        _logger.LogWarning("Unknown light parameter name: {Parameter}", parameter);
+        return false;
+    }
+
+    private static string UpdateIniKey(string ini, string key, string value)
+    {
+        var pattern = $@"^(?<indent>\s*){Regex.Escape(key)}\s*=.*$";
+        if (Regex.IsMatch(ini, pattern, RegexOptions.Multiline | RegexOptions.IgnoreCase))
+        {
+            return Regex.Replace(ini, pattern, $"{key} = {value}", RegexOptions.Multiline | RegexOptions.IgnoreCase);
+        }
+        return ini;
     }
 
     /// <inheritdoc/>

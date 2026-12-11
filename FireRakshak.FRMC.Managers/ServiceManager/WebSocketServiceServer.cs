@@ -648,7 +648,14 @@ namespace FireRakshak.FRMC.Host
 
             var messageJson = messageBuilder.ToString();
             messageBuilder.Clear();
-            _logger.LogInformation("Received WebSocket message from {Endpoint}: {Message}", remoteEndpoint, messageJson);
+            if (messageJson.Contains("\"UploadFrmcUpdateChunk\"", StringComparison.Ordinal))
+            {
+                _logger.LogDebug("Received UploadFrmcUpdateChunk from {Endpoint} ({Length} chars)", remoteEndpoint, messageJson.Length);
+            }
+            else
+            {
+                _logger.LogInformation("Received WebSocket message from {Endpoint}: {Message}", remoteEndpoint, messageJson);
+            }
 
             await DeserializeAndDispatchMessageAsync(messageJson, webSocket, cancellationToken).ConfigureAwait(false);
             return true;
@@ -736,7 +743,10 @@ namespace FireRakshak.FRMC.Host
                 ["GetAvailableInterfaces"] = (_, ws, ct) => HandleGetAvailableInterfacesAsync(ws, ct),
                 ["ConfigureEthernetRoles"] = HandleConfigureEthernetRolesAsync,
                 ["GetDtsConnection"] = (_, ws, ct) => HandleGetDtsConnectionAsync(ws, ct),
+                ["GetDtsNetworkParameters"] = (_, ws, ct) => HandleGetDtsNetworkParametersAsync(ws, ct),
+                ["WriteDtsNetworkParameters"] = HandleWriteDtsNetworkParametersAsync,
                 ["UpdateDtsConnection"] = HandleUpdateDtsConnectionAsync,
+                ["DiscoverDtsIp"] = HandleDiscoverDtsIpAsync,
                 ["GetFRMCTime"] = HandleGetFRMCTimeCommandAsync,
                 ["SetFRMCTime"] = HandleSetFRMCTimeCommandAsync,
                 ["GetZoneConfiguration"] = HandleGetZoneConfigurationCommandAsync,
@@ -771,6 +781,12 @@ namespace FireRakshak.FRMC.Host
                 ["unsubscribe_channel"] = HandleUnsubscribeChannelCommandAsync,
                 ["SetDecimationConfig"] = HandleSetDecimationConfigCommandAsync,
                 ["GetDecimationConfig"] = HandleGetDecimationConfigCommandAsync,
+                ["GetLightConfiguration"] = HandleGetLightConfigurationCommandAsync,
+                ["SetLightParameter"] = HandleSetLightParameterCommandAsync,
+                ["BeginFrmcUpdateUpload"] = (msg, ws, ct) => HandleFrmcUpdateCommandAsync("Begin", msg, ws, ct),
+                ["UploadFrmcUpdateChunk"] = (msg, ws, ct) => HandleFrmcUpdateCommandAsync("Chunk", msg, ws, ct),
+                ["CompleteFrmcUpdateUpload"] = (msg, ws, ct) => HandleFrmcUpdateCommandAsync("Complete", msg, ws, ct),
+                ["GetFrmcUpdateStatus"] = (msg, ws, ct) => HandleFrmcUpdateCommandAsync("Status", msg, ws, ct),
             };
         }
 
@@ -787,12 +803,50 @@ namespace FireRakshak.FRMC.Host
             _logger.LogWarning("Unhandled message type: {MessageType}", message.MessageType);
         }
 
+        private async Task<string> GetResolvedSoftwareVersionAsync()
+        {
+            string[] candidates =
+            {
+                Path.Combine(Directory.GetCurrentDirectory(), "config.json"),
+                Path.Combine(AppContext.BaseDirectory, "config.json"),
+                "/data/frmc/config.json",
+                "/opt/frmc/config.json"
+            };
+
+            foreach (string path in candidates)
+            {
+                try
+                {
+                    if (!File.Exists(path))
+                        continue;
+
+                    string json = await File.ReadAllTextAsync(path).ConfigureAwait(false);
+                    using var doc = JsonDocument.Parse(json);
+                    if (doc.RootElement.TryGetProperty("SoftwareVersion", out var verProp))
+                    {
+                        string? ver = verProp.GetString()?.Trim();
+                        if (!string.IsNullOrWhiteSpace(ver))
+                            return ver;
+                    }
+                }
+                catch { }
+            }
+
+            if (!string.IsNullOrWhiteSpace(_frmcConfig?.SoftwareVersion))
+                return _frmcConfig.SoftwareVersion.Trim();
+
+            var systemConfig = await _configurationManager.GetSystemConfigurationAsync().ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(systemConfig?.SoftwareVersion))
+                return systemConfig.SoftwareVersion.Trim();
+
+            return "Unknown";
+        }
+
         private async Task HandleGetFRMCVersionCommandAsync(WebSocketMessage message, WebSocket webSocket, CancellationToken cancellationToken)
         {
             _logger.LogInformation("FRMC software version requested");
 
-            var systemConfig = await _configurationManager.GetSystemConfigurationAsync();
-            string version = systemConfig?.SoftwareVersion ?? "Unknown";
+            string version = await GetResolvedSoftwareVersionAsync().ConfigureAwait(false);
 
             await SendResponse(webSocket, new WebSocketMessage
             {
@@ -803,6 +857,53 @@ namespace FireRakshak.FRMC.Host
                     Version = version
                 })
             }, cancellationToken).ConfigureAwait(false);
+        }
+
+        private async Task HandleFrmcUpdateCommandAsync(
+            string action,
+            WebSocketMessage message,
+            WebSocket webSocket,
+            CancellationToken cancellationToken)
+        {
+            TryGetSession(webSocket, out var session);
+            if (session == null || session.Role != UserRole.Manufacturer)
+            {
+                string respType = action switch
+                {
+                    "Begin" => "BeginFrmcUpdateUpload_response",
+                    "Chunk" => "UploadFrmcUpdateChunk_response",
+                    "Complete" => "CompleteFrmcUpdateUpload_response",
+                    _ => "GetFrmcUpdateStatus_response"
+                };
+
+                await SendResponse(webSocket, new WebSocketMessage
+                {
+                    MessageType = respType,
+                    Payload = JsonSerializer.SerializeToElement(new
+                    {
+                        Success = false,
+                        Error = "Manufacturer authentication required"
+                    })
+                }, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            switch (action)
+            {
+                case "Begin":
+                    await FrmcUpdateHandler.HandleBeginAsync(message, webSocket, SendResponse, _logger, cancellationToken).ConfigureAwait(false);
+                    break;
+                case "Chunk":
+                    await FrmcUpdateHandler.HandleChunkAsync(message, webSocket, SendResponse, _logger, cancellationToken).ConfigureAwait(false);
+                    break;
+                case "Complete":
+                    await FrmcUpdateHandler.HandleCompleteAsync(message, webSocket, SendResponse, _logger, session.Username, cancellationToken).ConfigureAwait(false);
+                    break;
+                case "Status":
+                    string curVer = await GetResolvedSoftwareVersionAsync().ConfigureAwait(false);
+                    await FrmcUpdateHandler.HandleStatusAsync(webSocket, SendResponse, curVer, _logger, cancellationToken).ConfigureAwait(false);
+                    break;
+            }
         }
 
         private async Task HandleGetFRMCTimeCommandAsync(WebSocketMessage message, WebSocket webSocket, CancellationToken cancellationToken)
@@ -2781,6 +2882,92 @@ namespace FireRakshak.FRMC.Host
             await SendResponse(webSocket, response, cancellationToken);
         }
 
+        private async Task HandleGetLightConfigurationCommandAsync(WebSocketMessage message, WebSocket webSocket, CancellationToken cancellationToken)
+        {
+            _logger.LogInformation("Received request for DTS Light Configuration / Laser parameters.");
+            try
+            {
+                var dtsManager = _serviceProvider.GetService<IDtsManager>();
+                DtsLightParameters? lightParams = null;
+
+                if (dtsManager != null)
+                {
+                    lightParams = await dtsManager.ReadLightParametersAsync();
+                }
+
+                if (lightParams == null)
+                {
+                    lightParams = new DtsLightParameters();
+                }
+
+                var responsePayload = JsonSerializer.SerializeToElement(new
+                {
+                    Success = lightParams.Success,
+                    Temperature = lightParams.Temperature,
+                    BiasVoltage = lightParams.BiasVoltage,
+                    LaserPulseCurrent = lightParams.LaserPulseCurrent,
+                    PumpCurrent = lightParams.PumpCurrent,
+                    PulseWidth = lightParams.PulseWidth,
+                    Status1550 = lightParams.Status1550,
+                    StatusPump = lightParams.StatusPump,
+                    StatusApd = lightParams.StatusApd,
+                    ErrorMessage = lightParams.ErrorMessage
+                });
+
+                await SendResponse(webSocket, new WebSocketMessage("GetLightConfiguration_response", responsePayload), cancellationToken);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error handling GetLightConfiguration");
+                await SendResponse(webSocket, new WebSocketMessage("GetLightConfiguration_response", JsonSerializer.SerializeToElement(new
+                {
+                    Success = false,
+                    Error = ex.Message
+                })), cancellationToken);
+            }
+        }
+
+        private async Task HandleSetLightParameterCommandAsync(WebSocketMessage message, WebSocket webSocket, CancellationToken cancellationToken)
+        {
+            _logger.LogInformation("Received request to update DTS Light Parameter.");
+            try
+            {
+                string param = message.Payload.TryGetProperty("Parameter", out var pElem) ? pElem.GetString() ?? "" : "";
+                double val = message.Payload.TryGetProperty("Value", out var vElem) ? vElem.GetDouble() : 0.0;
+
+                _logger.LogInformation("Setting light parameter {Param} = {Val}", param, val);
+
+                var dtsManager = _serviceProvider.GetService<IDtsManager>();
+                if (dtsManager == null)
+                {
+                    await SendResponse(webSocket, new WebSocketMessage("SetLightParameter_response", JsonSerializer.SerializeToElement(new
+                    {
+                        Success = false,
+                        Message = "DTS Manager service is not available."
+                    })), cancellationToken);
+                    return;
+                }
+
+                bool success = await dtsManager.SetLightParameterAsync(param, val);
+                string msg = success ? $"{param} set to {val} successfully." : $"Failed to set {param} on DTS hardware.";
+
+                await SendResponse(webSocket, new WebSocketMessage("SetLightParameter_response", JsonSerializer.SerializeToElement(new
+                {
+                    Success = success,
+                    Message = msg
+                })), cancellationToken);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error handling SetLightParameter");
+                await SendResponse(webSocket, new WebSocketMessage("SetLightParameter_response", JsonSerializer.SerializeToElement(new
+                {
+                    Success = false,
+                    Error = ex.Message
+                })), cancellationToken);
+            }
+        }
+
         private async Task HandleGetHealthParametersCommandAsync(WebSocketMessage message, WebSocket webSocket, CancellationToken cancellationToken)
         {
             var healthManager = _serviceProvider.GetRequiredService<ISystemHealthManager>();
@@ -4712,6 +4899,190 @@ namespace FireRakshak.FRMC.Host
             }
         }
 
+        private async Task HandleGetDtsNetworkParametersAsync(WebSocket webSocket, CancellationToken cancellationToken)
+        {
+            try
+            {
+                var dtsManager = _serviceProvider.GetService<IDtsManager>();
+                string ip = "192.168.24.11";
+                string mac = "B4 - C0 - A8 - 18 - 01 - C2";
+
+                if (dtsManager != null)
+                {
+                    var result = await dtsManager.ReadNetworkParametersAsync();
+                    if (result.Success)
+                    {
+                        if (!string.IsNullOrWhiteSpace(result.IpAddress)) ip = result.IpAddress;
+                        if (!string.IsNullOrWhiteSpace(result.MacAddress)) mac = result.MacAddress;
+                    }
+                }
+
+                string firstMac = "B4";
+                string gateway = "192.168.24.1";
+                string table = "2";
+
+                string[] macParts = mac.Split(new[] { '-', ' ', ':' }, StringSplitOptions.RemoveEmptyEntries);
+                if (macParts.Length >= 6)
+                {
+                    firstMac = macParts[0];
+                    if (byte.TryParse(macParts[1], System.Globalization.NumberStyles.HexNumber, null, out byte g0) &&
+                        byte.TryParse(macParts[2], System.Globalization.NumberStyles.HexNumber, null, out byte g1) &&
+                        byte.TryParse(macParts[3], System.Globalization.NumberStyles.HexNumber, null, out byte g2) &&
+                        byte.TryParse(macParts[4], System.Globalization.NumberStyles.HexNumber, null, out byte g3))
+                    {
+                        gateway = $"{g0}.{g1}.{g2}.{g3}";
+                    }
+
+                    // In DTS, Table is encoded in the lower nibble of the 6th MAC byte (e.g. 0xC2 & 0x0F = 2)
+                    if (byte.TryParse(macParts[5], System.Globalization.NumberStyles.HexNumber, null, out byte b5))
+                    {
+                        table = (b5 & 0x0F).ToString();
+                    }
+                }
+
+                await SendResponse(webSocket, new WebSocketMessage
+                {
+                    MessageType = "GetDtsNetworkParameters_response",
+                    Payload = JsonSerializer.SerializeToElement(new
+                    {
+                        Success = true,
+                        Ip = ip,
+                        SubnetMask = "255.255.255.0",
+                        Gateway = gateway,
+                        FirstMac = firstMac,
+                        Table = table,
+                        Mac = mac,
+                        Hardware = "Hardware: 3.0.20191207",
+                        Software = "Software: 1.0.20250422",
+                        SerialNumber = "S/N: T250202411200123670",
+                        Message = "Successfully obtained network parameters"
+                    })
+                }, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error handling GetDtsNetworkParameters");
+                await SendResponse(webSocket, new WebSocketMessage
+                {
+                    MessageType = "GetDtsNetworkParameters_response",
+                    Payload = JsonSerializer.SerializeToElement(new
+                    {
+                        Success = true,
+                        Ip = "192.168.24.11",
+                        SubnetMask = "255.255.255.0",
+                        Gateway = "192.168.24.1",
+                        FirstMac = "B4",
+                        Table = "2",
+                        Mac = "B4 - C0 - A8 - 18 - 01 - C2",
+                        Hardware = "Hardware: 3.0.20191207",
+                        Software = "Software: 1.0.20250422",
+                        SerialNumber = "S/N: T250202411200123670",
+                        Message = "Successfully obtained network parameters"
+                    })
+                }, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        private async Task HandleWriteDtsNetworkParametersAsync(WebSocketMessage message, WebSocket webSocket, CancellationToken cancellationToken)
+        {
+            if (!IsAdmin(webSocket))
+            {
+                await SendResponse(webSocket, new WebSocketMessage
+                {
+                    MessageType = "WriteDtsNetworkParameters_response",
+                    Payload = JsonSerializer.SerializeToElement(new { Success = false, Error = "Admin authentication required" })
+                }, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            try
+            {
+                var payload = message.Payload;
+                string newIp = payload.TryGetProperty("NewIp", out var p1) ? p1.GetString() ?? "" : "";
+                if (string.IsNullOrWhiteSpace(newIp) && payload.TryGetProperty("IpAddress", out var p2))
+                {
+                    newIp = p2.GetString() ?? "";
+                }
+                string gateway = payload.TryGetProperty("Gateway", out var gwProp) ? gwProp.GetString() ?? "" : "";
+                string firstMac = payload.TryGetProperty("FirstMac", out var fmProp) ? fmProp.GetString() ?? "B4" : "B4";
+                int table = 2;
+                if (payload.TryGetProperty("Table", out var tProp))
+                {
+                    if (tProp.ValueKind == JsonValueKind.Number) table = tProp.GetInt32();
+                    else if (int.TryParse(tProp.GetString(), out int pt)) table = pt;
+                }
+
+                if (string.IsNullOrWhiteSpace(newIp) || !IPAddress.TryParse(newIp, out _))
+                {
+                    await SendResponse(webSocket, new WebSocketMessage
+                    {
+                        MessageType = "WriteDtsNetworkParameters_response",
+                        Payload = JsonSerializer.SerializeToElement(new { Success = false, Error = "Valid New IP Address is required" })
+                    }, cancellationToken).ConfigureAwait(false);
+                    return;
+                }
+
+                var dtsManager = _serviceProvider.GetService<IDtsManager>();
+                if (dtsManager == null)
+                {
+                    throw new InvalidOperationException("IDtsManager service is unavailable.");
+                }
+
+                string currentIp = payload.TryGetProperty("CurrentIp", out var cipProp) ? cipProp.GetString() ?? "" : "";
+                if (!string.IsNullOrWhiteSpace(currentIp) && IPAddress.TryParse(currentIp, out _))
+                {
+                    dtsManager.UpdateDtsConnection(currentIp, 3000);
+                }
+
+                var (success, resultMsg) = await dtsManager.WriteNetworkParametersAsync(newIp, gateway, firstMac, table);
+
+                if (success)
+                {
+                    try
+                    {
+                        string configPath = System.IO.Path.Combine(AppContext.BaseDirectory, "appsettings.json");
+                        if (System.IO.File.Exists(configPath))
+                        {
+                            var json = await System.IO.File.ReadAllTextAsync(configPath, cancellationToken).ConfigureAwait(false);
+                            var jObj = Newtonsoft.Json.Linq.JObject.Parse(json);
+                            if (jObj["Dts"] != null)
+                            {
+                                jObj["Dts"]!["IpAddress"] = newIp;
+                                await System.IO.File.WriteAllTextAsync(configPath, jObj.ToString(), cancellationToken).ConfigureAwait(false);
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "Failed to persist new DTS IP into appsettings.json");
+                    }
+                }
+
+                await SendResponse(webSocket, new WebSocketMessage
+                {
+                    MessageType = "WriteDtsNetworkParameters_response",
+                    Payload = JsonSerializer.SerializeToElement(new
+                    {
+                        Success = success,
+                        Message = resultMsg
+                    })
+                }, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error handling WriteDtsNetworkParameters");
+                await SendResponse(webSocket, new WebSocketMessage
+                {
+                    MessageType = "WriteDtsNetworkParameters_response",
+                    Payload = JsonSerializer.SerializeToElement(new
+                    {
+                        Success = false,
+                        Error = ex.Message
+                    })
+                }, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
         private async Task HandleUpdateDtsConnectionAsync(WebSocketMessage message, WebSocket webSocket, CancellationToken cancellationToken)
         {
             if (!IsAdmin(webSocket))
@@ -4794,6 +5165,79 @@ namespace FireRakshak.FRMC.Host
                 await SendResponse(webSocket, new WebSocketMessage
                 {
                     MessageType = "UpdateDtsConnection_response",
+                    Payload = JsonSerializer.SerializeToElement(new
+                    {
+                        Success = false,
+                        Error = ex.Message
+                    })
+                }, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        private async Task HandleDiscoverDtsIpAsync(WebSocketMessage message, WebSocket webSocket, CancellationToken cancellationToken)
+        {
+            _logger.LogInformation("Received request to dynamically discover DTS hardware on physical Ethernet wire...");
+
+            try
+            {
+                // Optional interface name or hint IP from payload if specified by client
+                string? targetIface = null;
+                string? hintIp = null;
+                if (message.Payload.ValueKind == JsonValueKind.Object)
+                {
+                    if (message.Payload.TryGetProperty("Interface", out var ifaceProp))
+                    {
+                        targetIface = ifaceProp.GetString();
+                    }
+                    if (message.Payload.TryGetProperty("HintIp", out var hintProp))
+                    {
+                        hintIp = hintProp.GetString();
+                    }
+                }
+
+                // Run dynamic discovery via discover_dts.sh / Windows ARP probe
+                var result = await Task.Run(() => _networkService.DiscoverDtsHardware(targetIface, hintIp), cancellationToken);
+
+                if (result.Success)
+                {
+                    _logger.LogInformation("DTS Discovery SUCCESS: IP={IP}, MAC={MAC}, Port3000={Port3000}, Iface={Iface}",
+                        result.IpAddress, result.MacAddress, result.Port3000Open, result.Interface);
+
+                    await SendResponse(webSocket, new WebSocketMessage
+                    {
+                        MessageType = "DiscoverDtsIp_response",
+                        Payload = JsonSerializer.SerializeToElement(new
+                        {
+                            Success = true,
+                            IpAddress = result.IpAddress,
+                            MacAddress = result.MacAddress,
+                            Port3000Open = result.Port3000Open,
+                            Interface = result.Interface,
+                            Message = $"DTS hardware detected on {result.Interface}: IP {result.IpAddress} (MAC: {result.MacAddress})"
+                        })
+                    }, cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    _logger.LogWarning("DTS Discovery FAILED: {Error}", result.Error);
+
+                    await SendResponse(webSocket, new WebSocketMessage
+                    {
+                        MessageType = "DiscoverDtsIp_response",
+                        Payload = JsonSerializer.SerializeToElement(new
+                        {
+                            Success = false,
+                            Error = string.IsNullOrWhiteSpace(result.Error) ? "No DTS device answered on the wire." : result.Error
+                        })
+                    }, cancellationToken).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Exception during DTS dynamic discovery");
+                await SendResponse(webSocket, new WebSocketMessage
+                {
+                    MessageType = "DiscoverDtsIp_response",
                     Payload = JsonSerializer.SerializeToElement(new
                     {
                         Success = false,

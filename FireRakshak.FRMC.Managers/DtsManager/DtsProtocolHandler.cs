@@ -140,37 +140,32 @@ public class DtsProtocolHandler : IDisposable
 
             _tcpClient = new TcpClient();
 
-            var stopwatch = Stopwatch.StartNew();
-            var retryInterval = TimeSpan.FromSeconds(5);
-
-            while (stopwatch.Elapsed < _dtsOptions.ConnectionRetryPeriod)
+            if (string.IsNullOrWhiteSpace(_dtsOptions.IpAddress))
             {
-                try
-                {
-                    _logger.LogInformation(
-                        "Attempting to connect to DTS at {Ip}:{Port} (Elapsed: {Elapsed})",
-                        _dtsOptions.IpAddress,
-                        _dtsOptions.Port,
-                        stopwatch.Elapsed);
-
-                    await _tcpClient.ConnectAsync(
-                        _dtsOptions.IpAddress,
-                        _dtsOptions.Port);
-
-                    _stream = _tcpClient.GetStream();
-                    _logger.LogInformation("Successfully connected to DTS.");
-                    return;
-                }
-                catch (SocketException ex)
-                {
-                    _logger.LogWarning(ex, "Failed to connect to DTS. Retrying...");
-                    _tcpClient.Dispose();
-                    _tcpClient = new TcpClient(); // ⚠️ MUST recreate
-                    await Task.Delay(retryInterval);
-                }
+                _logger.LogWarning("DTS IP address is not configured.");
+                return;
             }
 
-            throw new TimeoutException("Failed to connect to DTS.");
+            _logger.LogInformation("Attempting to connect to DTS at {Ip}:{Port}...", _dtsOptions.IpAddress, _dtsOptions.Port);
+
+            using var cts = new CancellationTokenSource(1500);
+            await _tcpClient.ConnectAsync(_dtsOptions.IpAddress, _dtsOptions.Port, cts.Token);
+
+            _stream = _tcpClient.GetStream();
+            _logger.LogInformation("Successfully connected to DTS.");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("Failed to connect to DTS at {Ip}:{Port}: {Error}", _dtsOptions.IpAddress, _dtsOptions.Port, ex.Message);
+            try
+            {
+                _tcpClient?.Dispose();
+            }
+            catch
+            {
+                // Ignore disposal errors
+            }
+            _tcpClient = new TcpClient();
         }
         finally
         {

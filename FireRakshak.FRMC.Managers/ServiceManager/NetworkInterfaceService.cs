@@ -3,8 +3,11 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 
 namespace FireRakshak.FRMC.Managers.ServiceManager;
@@ -313,8 +316,9 @@ private void ApplyWindowsStaticIp(
 
             if (process.ExitCode != 0)
             {
-                _logger?.LogError("Command failed with exit code {ExitCode}. Error: {Error}", process.ExitCode, error);
-                throw new Exception(error);
+                string combinedError = !string.IsNullOrWhiteSpace(error) ? error : (!string.IsNullOrWhiteSpace(output) ? output : $"Exit code {process.ExitCode}");
+                _logger?.LogError("Command failed with exit code {ExitCode}. Error: {Error}", process.ExitCode, combinedError);
+                throw new Exception(combinedError);
             }
             else if (!string.IsNullOrWhiteSpace(error))
             {
@@ -337,6 +341,342 @@ private void ApplyWindowsStaticIp(
 
         return string.Join("-", Enumerable.Range(0, 6).Select(i => mac.Substring(i * 2, 2)));
     }
+
+    public DtsDiscoveryResult DiscoverDtsHardware(string? interfaceName = null, string? hintIp = null)
+    {
+        _logger?.LogInformation("Starting DTS hardware discovery via discover_dts.sh (Target Interface: {Interface}, Hint IP: {HintIp})",
+            interfaceName ?? "Auto-detect", hintIp ?? "None");
+
+        string[] searchPaths = new[]
+        {
+            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Scripts", "discover_dts.sh"),
+            Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "discover_dts.sh"),
+            "/usr/local/bin/discover_dts.sh"
+        };
+
+        string scriptPath = "";
+        foreach (var path in searchPaths)
+        {
+            if (File.Exists(path))
+            {
+                scriptPath = path;
+                break;
+            }
+        }
+
+        if (string.IsNullOrEmpty(scriptPath))
+        {
+            string errorMsg = $"Critical: discover_dts.sh not found. Searched in: {string.Join(", ", searchPaths)}";
+            _logger?.LogError(errorMsg);
+            return new DtsDiscoveryResult { Success = false, Error = errorMsg };
+        }
+
+        if (!OperatingSystem.IsWindows())
+        {
+            try
+            {
+                // Normalize line endings
+                string content = File.ReadAllText(scriptPath);
+                if (content.Contains("\r\n"))
+                {
+                    File.WriteAllText(scriptPath, content.Replace("\r\n", "\n"));
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger?.LogWarning(ex, "Failed to normalize line endings for {Path}.", scriptPath);
+            }
+
+            RunCommand("sudo", $"chmod +x \"{scriptPath}\"");
+
+            string ifaceArg = string.IsNullOrWhiteSpace(interfaceName) ? "" : $"\"{interfaceName}\"";
+            string output = RunCommand("sudo", $"bash \"{scriptPath}\" {ifaceArg}".Trim());
+
+            _logger?.LogInformation("discover_dts.sh output: {Output}", output);
+
+            if (output.StartsWith("SUCCESS|", StringComparison.OrdinalIgnoreCase))
+            {
+                var parts = output.Split('|');
+                return new DtsDiscoveryResult
+                {
+                    Success = true,
+                    IpAddress = parts.Length > 1 ? parts[1].Trim() : "",
+                    MacAddress = parts.Length > 2 ? parts[2].Trim() : "",
+                    Port3000Open = parts.Length > 3 && parts[3].Trim().Equals("OPEN", StringComparison.OrdinalIgnoreCase),
+                    Interface = parts.Length > 4 ? parts[4].Trim() : ""
+                };
+            }
+            else
+            {
+                var parts = output.Split('|');
+                string error = parts.Length > 1 ? parts[1].Trim() : output;
+                return new DtsDiscoveryResult { Success = false, Error = error };
+            }
+        }
+        else
+        {
+            return DiscoverDtsWindows(hintIp);
+        }
+    }
+
+    [DllImport("iphlpapi.dll", ExactSpelling = true)]
+    private static extern int SendARP(int destIp, int srcIp, byte[] macAddr, ref uint physicalAddrLen);
+
+    private static List<string> GetCandidateSubnets(string? hintIp = null)
+    {
+        var subnets = new List<string>();
+
+        if (!string.IsNullOrWhiteSpace(hintIp) && IPAddress.TryParse(hintIp, out var parsedHint) &&
+            parsedHint.AddressFamily == AddressFamily.InterNetwork)
+        {
+            var b = parsedHint.GetAddressBytes();
+            subnets.Add($"{b[0]}.{b[1]}.{b[2]}");
+        }
+
+        try
+        {
+            foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus != OperationalStatus.Up || ni.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+                {
+                    continue;
+                }
+
+                var ipProps = ni.GetIPProperties();
+                foreach (var unicast in ipProps.UnicastAddresses)
+                {
+                    if (unicast.Address.AddressFamily == AddressFamily.InterNetwork)
+                    {
+                        var bytes = unicast.Address.GetAddressBytes();
+                        string prefix = $"{bytes[0]}.{bytes[1]}.{bytes[2]}";
+                        if (!subnets.Contains(prefix) && !prefix.StartsWith("127.") && !prefix.StartsWith("169.254"))
+                        {
+                            subnets.Add(prefix);
+                        }
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Ignore interface query failure and rely on default subnets
+        }
+
+        string[] defaults = new[] { "192.168.53", "192.168.43", "192.168.20", "192.168.24", "192.168.44", "192.168.33", "192.168.0", "192.168.1", "192.168.10", "192.168.100", "192.168.2" };
+        foreach (var def in defaults)
+        {
+            if (!subnets.Contains(def))
+            {
+                subnets.Add(def);
+            }
+        }
+
+        return subnets;
+    }
+
+    private static bool TryArpProbe(string ipStr, out string macAddress)
+    {
+        macAddress = string.Empty;
+        if (!IPAddress.TryParse(ipStr, out var ip))
+        {
+            return false;
+        }
+
+        byte[] mac = new byte[6];
+        uint len = (uint)mac.Length;
+        int destIp = BitConverter.ToInt32(ip.GetAddressBytes(), 0);
+
+        if (SendARP(destIp, 0, mac, ref len) == 0 && len == 6)
+        {
+            macAddress = string.Join("-", mac.Select(b => b.ToString("X2")));
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsPort3000Open(string ipStr, int timeoutMs = 200)
+    {
+        try
+        {
+            using var client = new TcpClient();
+            var task = client.ConnectAsync(ipStr, 3000);
+            return task.Wait(timeoutMs) && client.Connected;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static DtsDiscoveryResult? FindDtsPriorityHost(IEnumerable<string> prefixes, string? hintIp = null)
+    {
+        var priorityHosts = new List<int> { 14, 16, 12, 11, 1, 2, 10, 20, 24, 33, 50, 100, 200 };
+
+        if (!string.IsNullOrWhiteSpace(hintIp) && IPAddress.TryParse(hintIp, out var parsedHint) &&
+            parsedHint.AddressFamily == AddressFamily.InterNetwork)
+        {
+            int lastOctet = parsedHint.GetAddressBytes()[3];
+            if (!priorityHosts.Contains(lastOctet))
+            {
+                priorityHosts.Insert(0, lastOctet);
+            }
+        }
+
+        foreach (var prefix in prefixes)
+        {
+            DtsDiscoveryResult? match = null;
+            Parallel.ForEach(priorityHosts, (host, state) =>
+            {
+                if (state.IsStopped) return;
+                string ipStr = $"{prefix}.{host}";
+                if (TryArpProbe(ipStr, out var mac) && IsPort3000Open(ipStr))
+                {
+                    match = new DtsDiscoveryResult
+                    {
+                        Success = true,
+                        IpAddress = ipStr,
+                        MacAddress = mac,
+                        Port3000Open = true,
+                        Interface = "Ethernet"
+                    };
+                    state.Stop();
+                }
+            });
+
+            if (match != null)
+            {
+                return match;
+            }
+        }
+
+        return null;
+    }
+
+    private static DtsDiscoveryResult? FindDtsBySweep(IEnumerable<string> prefixes)
+    {
+        foreach (var prefix in prefixes.Take(2))
+        {
+            string? foundIp = null;
+            string? foundMac = null;
+
+            Parallel.For(1, 255, (host, state) =>
+            {
+                if (state.IsStopped) return;
+                string ipStr = $"{prefix}.{host}";
+                if (TryArpProbe(ipStr, out var mac) && IsPort3000Open(ipStr))
+                {
+                    foundIp = ipStr;
+                    foundMac = mac;
+                    state.Stop();
+                }
+            });
+
+            if (foundIp != null && foundMac != null)
+            {
+                return new DtsDiscoveryResult
+                {
+                    Success = true,
+                    IpAddress = foundIp,
+                    MacAddress = foundMac,
+                    Port3000Open = true,
+                    Interface = "Ethernet"
+                };
+            }
+        }
+
+        return null;
+    }
+
+    private static DtsDiscoveryResult? FindArpFallback(IEnumerable<string> prefixes)
+    {
+        foreach (var prefix in prefixes.Take(2))
+        {
+            string? foundIp = null;
+            string? foundMac = null;
+
+            Parallel.For(1, 255, (host, state) =>
+            {
+                if (state.IsStopped) return;
+                string ipStr = $"{prefix}.{host}";
+                if (TryArpProbe(ipStr, out var mac))
+                {
+                    foundIp = ipStr;
+                    foundMac = mac;
+                    state.Stop();
+                }
+            });
+
+            if (foundIp != null && foundMac != null)
+            {
+                return new DtsDiscoveryResult
+                {
+                    Success = true,
+                    IpAddress = foundIp,
+                    MacAddress = foundMac,
+                    Port3000Open = false,
+                    Interface = "Ethernet"
+                };
+            }
+        }
+
+        return null;
+    }
+
+    private DtsDiscoveryResult DiscoverDtsWindows(string? hintIp = null)
+    {
+        _logger?.LogInformation("Running Windows native ARP discovery for DTS hardware on Ethernet cable (Hint IP: {HintIp})...", hintIp ?? "None");
+
+        try
+        {
+            var prefixes = GetCandidateSubnets(hintIp);
+
+            // 1. Fast check priority DTS host IPs across candidate subnets
+            var result = FindDtsPriorityHost(prefixes, hintIp);
+            if (result != null)
+            {
+                _logger?.LogInformation("Found DTS hardware on priority host: IP={IP}, MAC={MAC}", result.IpAddress, result.MacAddress);
+                return result;
+            }
+
+            // 2. Parallel sweep for DTS with Port 3000 OPEN
+            result = FindDtsBySweep(prefixes);
+            if (result != null)
+            {
+                _logger?.LogInformation("Found DTS hardware via subnet sweep: IP={IP}, MAC={MAC}", result.IpAddress, result.MacAddress);
+                return result;
+            }
+
+            // 3. Fallback: Any device answering ARP
+            result = FindArpFallback(prefixes);
+            if (result != null)
+            {
+                _logger?.LogWarning("Found device responding to ARP, but Port 3000 is CLOSED: IP={IP}, MAC={MAC}", result.IpAddress, result.MacAddress);
+                return result;
+            }
+
+            return new DtsDiscoveryResult
+            {
+                Success = false,
+                Error = "No DTS hardware responded to ARP on Windows Ethernet cable."
+            };
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogError(ex, "Windows ARP discovery error");
+            return new DtsDiscoveryResult { Success = false, Error = ex.Message };
+        }
+    }
+}
+
+public class DtsDiscoveryResult
+{
+    public bool Success { get; set; }
+    public string IpAddress { get; set; } = string.Empty;
+    public string MacAddress { get; set; } = string.Empty;
+    public bool Port3000Open { get; set; }
+    public string Interface { get; set; } = string.Empty;
+    public string Error { get; set; } = string.Empty;
 }
 
 public class EthernetInterfaceInfo

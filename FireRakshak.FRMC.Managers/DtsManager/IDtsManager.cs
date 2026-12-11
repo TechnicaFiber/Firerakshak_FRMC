@@ -97,4 +97,67 @@ public interface IDtsManager
     /// <param name="channelIndex">Optional 0-based channel index to trigger CMD 0x23 calibration calculation.</param>
     /// <returns>A tuple containing success status, updated ASCII INI payload, and error message if any.</returns>
     Task<(bool Success, string? IniPayload, string? ErrorMessage)> ApplyCalibrationAndReadBackAsync(string iniPayload, byte? channelIndex = null);
+
+    /// <summary>
+    /// Sets an individual optical laser parameter (PumpCurrent, PulseWidth, Bias, LaserCurrent).
+    /// </summary>
+    /// <param name="parameter">The parameter name.</param>
+    /// <param name="value">The parameter value to apply.</param>
+    /// <returns>True if applied successfully, false otherwise.</returns>
+    Task<bool> SetLightParameterAsync(string parameter, double value);
+
+    /// <summary>
+    /// Sets the APD bias voltage on the DTS hardware.
+    /// </summary>
+    /// <param name="biasVoltage">Bias voltage in volts (V).</param>
+    /// <returns>True if successful, false otherwise.</returns>
+    Task<bool> SetBiasVoltageAsync(double biasVoltage);
+
+    /// <summary>
+    /// Sets the DFB laser pulse current on the DTS hardware.
+    /// </summary>
+    /// <param name="laserCurrentMa">Laser current in milliamps (mA).</param>
+    /// <returns>True if successful, false otherwise.</returns>
+    Task<bool> SetLaserCurrentAsync(double laserCurrentMa);
+
+    /// <summary>
+    /// Sets the EDFA pump current via TCP command (CMD 0x1E).
+    /// </summary>
+    /// <param name="currentMa">Pump current in milliamps (mA).</param>
+    /// <returns>True if successful, false otherwise.</returns>
+    Task<bool> SetPumpCurrentAsync(double currentMa);
+
+    /// <summary>
+    /// Sets the laser pulse width via TCP command (CMD 0xC5).
+    /// </summary>
+    /// <param name="pulseWidthNs">Pulse width in nanoseconds (ns). Range: 0-200.</param>
+    /// <returns>True if successful, false otherwise.</returns>
+    Task<bool> SetPulseWidthAsync(byte pulseWidthNs);
+
+    /// <summary>
+    /// Reads optical module / light parameters by issuing the 3 hardware queries captured in Wireshark:
+    /// 1. Query Module Temperature (CMD 0x03 -> 0x03)
+    /// 2. Query DFB Laser Parameters (CMD 0x03 -> 0xDE): Laser current, 1550 Status, Pump Status, APD Status
+    /// 3. Query Overall Parameters (CMD 0x03 -> 0xDD): Pump current, Pulse width, Bias voltage
+    /// </summary>
+    /// <returns>Strongly-typed DTS light parameters.</returns>
+    Task<DtsLightParameters> ReadLightParametersAsync();
+
+    /// <summary>
+    /// Reads network parameters (IP and MAC address) from the DTS module using CMD 0x51.
+    /// Frame: CC 55 00 00 00 03 FF 51 17
+    /// </summary>
+    /// <returns>A tuple containing success flag, IP address, MAC address, and error message.</returns>
+    Task<(bool Success, string IpAddress, string MacAddress, string? ErrorMessage)> ReadNetworkParametersAsync();
+
+    /// <summary>
+    /// Writes network parameters (IP, Gateway, MAC, Table) to the DTS module using CMD 0x50 and restarts the module with CMD 0x13.
+    /// Frame: CC 55 00 00 00 0D FF 50 [IP: 4B] [MAC: 6B] [SUM: 1B]
+    /// </summary>
+    /// <param name="newIp">New IP address to set.</param>
+    /// <param name="gateway">Gateway IP address.</param>
+    /// <param name="firstMac">First MAC hex byte (defaults to "B4").</param>
+    /// <param name="table">DTS mode table index (defaults to 2).</param>
+    /// <returns>A tuple containing success flag and a status message.</returns>
+    Task<(bool Success, string Message)> WriteNetworkParametersAsync(string newIp, string gateway, string firstMac = "B4", int table = 2);
 }

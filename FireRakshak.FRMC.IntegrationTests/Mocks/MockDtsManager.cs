@@ -318,6 +318,102 @@ public class MockDtsManager : IDtsManager
         );
     }
 
+    public void ResetFiberBreakState()
+    {
+        SimulateFiberBreak = false;
+    }
+
+    public void UpdateDtsConnection(string ip, int port)
+    {
+    }
+
+    public Task<(bool Success, string? IniPayload, string? ErrorMessage)> ReadConfigurationIniAsync()
+    {
+        return Task.FromResult((true, (string?)"[global]\nlasercurrent = 70\npulsewidth = 10\n", (string?)null));
+    }
+
+    public Task<(bool Success, string? ErrorMessage)> WriteConfigurationIniAsync(string iniPayload)
+    {
+        return Task.FromResult((true, (string?)null));
+    }
+
+    public Task<(bool Success, string? IniPayload, string? ErrorMessage)> ApplyCalibrationAndReadBackAsync(string iniPayload, byte? channelIndex = null)
+    {
+        return Task.FromResult((true, (string?)iniPayload, (string?)null));
+    }
+
+    public Task<bool> SetPumpCurrentAsync(double currentMa)
+    {
+        SetPumpCurrent(currentMa);
+        return Task.FromResult(true);
+    }
+
+    public Task<bool> SetPulseWidthAsync(byte pulseWidthNs)
+    {
+        if (_configuration != null)
+        {
+            _configuration.PulseWidth = pulseWidthNs;
+        }
+        return Task.FromResult(true);
+    }
+
+    public Task<bool> SetBiasVoltageAsync(double biasVoltage)
+    {
+        _healthParameters = new HealthParameters(
+            _healthParameters.LampStatus,
+            _healthParameters.DtsResponsive,
+            _healthParameters.ModuleTemperature,
+            biasVoltage,
+            _healthParameters.LaserCurrent,
+            _healthParameters.PumpCurrent,
+            DateTime.UtcNow
+        );
+        return Task.FromResult(true);
+    }
+
+    public Task<bool> SetLaserCurrentAsync(double laserCurrentMa)
+    {
+        _healthParameters = new HealthParameters(
+            _healthParameters.LampStatus,
+            _healthParameters.DtsResponsive,
+            _healthParameters.ModuleTemperature,
+            _healthParameters.ApdValue,
+            laserCurrentMa,
+            _healthParameters.PumpCurrent,
+            DateTime.UtcNow
+        );
+        return Task.FromResult(true);
+    }
+
+    public Task<bool> SetLightParameterAsync(string parameter, double value)
+    {
+        if (string.Equals(parameter, "PumpCurrent", StringComparison.OrdinalIgnoreCase))
+            return SetPumpCurrentAsync(value);
+        if (string.Equals(parameter, "PulseWidth", StringComparison.OrdinalIgnoreCase))
+            return SetPulseWidthAsync((byte)value);
+        if (string.Equals(parameter, "Bias", StringComparison.OrdinalIgnoreCase))
+            return SetBiasVoltageAsync(value);
+        if (string.Equals(parameter, "LaserCurrent", StringComparison.OrdinalIgnoreCase))
+            return SetLaserCurrentAsync(value);
+        return Task.FromResult(false);
+    }
+
+    public Task<DtsLightParameters> ReadLightParametersAsync()
+    {
+        return Task.FromResult(new DtsLightParameters
+        {
+            Temperature = _healthParameters.ModuleTemperature,
+            BiasVoltage = _healthParameters.ApdValue,
+            LaserPulseCurrent = _healthParameters.LaserCurrent,
+            PumpCurrent = _healthParameters.PumpCurrent,
+            PulseWidth = _configuration?.PulseWidth ?? 10,
+            Status1550 = _healthParameters.LampStatus,
+            StatusPump = true,
+            StatusApd = true,
+            Success = true
+        });
+    }
+
     public void Reset()
     {
         _isConnected = false; // Reset connection state
@@ -359,5 +455,15 @@ public class MockDtsManager : IDtsManager
             pumpCurrent: 90,
             lastCheck: DateTime.UtcNow
         );
+    }
+
+    public Task<(bool Success, string IpAddress, string MacAddress, string? ErrorMessage)> ReadNetworkParametersAsync()
+    {
+        return Task.FromResult((true, "192.168.24.11", "B4 - C0 - A8 - 18 - 01 - C2", (string?)null));
+    }
+
+    public Task<(bool Success, string Message)> WriteNetworkParametersAsync(string newIp, string gateway, string firstMac = "B4", int table = 2)
+    {
+        return Task.FromResult((true, "Parameters updated and module restarted successfully."));
     }
 }

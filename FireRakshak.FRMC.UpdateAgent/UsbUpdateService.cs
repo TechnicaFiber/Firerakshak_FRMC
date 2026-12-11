@@ -1,11 +1,13 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Net.WebSockets;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Hosting;
@@ -19,17 +21,42 @@ namespace FireRakshak.FRMC.UpdateAgent
     {
         private readonly ILogger<UsbUpdateService> _logger;
         private readonly UpdateOptions _options;
-        private readonly string _agentVersion = "1.3.0";
+        private readonly string _agentVersion = "2.0.0";
         private readonly List<string> _sessionLogs = new();
         private readonly HashSet<string> _processedDrives = new();
+        private string? _activeOtaRequestId;
+        private string? _activeOtaTargetVersion;
 
+        private static readonly HashSet<string> PreservedRootFiles = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "license.json", "license.sig", "localhost.pfx", "appsettings.json"
+        };
+
+        private static readonly HashSet<string> PreservedRootDirs = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "Config", "Scripts", "Logs", "AuditLogs", "AlarmLogs", "EventHistory"
+        };
+
+        private static readonly HashSet<string> ExcludedPackageFiles = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "license.json", "license.sig", "createdump"
+        };
 
         public UsbUpdateService(ILogger<UsbUpdateService> logger, IOptions<UpdateOptions> options)
         {
             _logger = logger;
             _options = options.Value;
 
-            // Dynamically set filenames based on DeviceId
+            // Auto-fallback to V1 /opt/frmc if running on an eMMC-only V1 board
+            if (OperatingSystem.IsLinux() && !Directory.Exists(_options.InstallPath) && Directory.Exists("/opt/frmc"))
+            {
+                _options.InstallPath = "/opt/frmc";
+                if (_options.BackupPath == "/data/backup")
+                    _options.BackupPath = "/opt/frmc_backup";
+                if (_options.LocalSecurityLogPath == "/data/var_log/security_audit.log")
+                    _options.LocalSecurityLogPath = "/var/log/frmc_security_audit.log";
+            }
+
             if (!string.IsNullOrEmpty(_options.DeviceId))
             {
                 _options.UpdateFileName = $"{_options.DeviceId}.zip";
@@ -182,8 +209,11 @@ namespace FireRakshak.FRMC.UpdateAgent
             return JsonSerializer.Serialize(data, new JsonSerializerOptions { WriteIndented = true });
         }
 
-        private async Task DumpLogsAsync(string drivePath, bool isAuthorized = true)
+        private async Task DumpLogsAsync(string? drivePath, bool isAuthorized = true)
         {
+            if (string.IsNullOrEmpty(drivePath) || !Directory.Exists(drivePath))
+                return;
+
             try
             {
                 string statusFilePath = Path.Combine(drivePath, "update_status.txt");
@@ -236,12 +266,16 @@ namespace FireRakshak.FRMC.UpdateAgent
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
             _logger.LogInformation("FRMC Firmware Update Agent v{Version} started", _agentVersion);
-            _logger.LogInformation("Monitoring {MountRoot} for update file: {FileName}", _options.MountRoot, _options.UpdateFileName);
+            _logger.LogInformation("Monitoring {MountRoot} and OTA staging {OtaPath} for update file: {FileName}",
+                _options.MountRoot, _options.OtaStagingPath, _options.UpdateFileName);
+
+            EnsureOtaStagingDirectory();
 
             while (!stoppingToken.IsCancellationRequested)
             {
                 try
                 {
+                    await CheckForOtaUpdatesAsync(stoppingToken);
                     await CheckForUpdatesAsync(stoppingToken);
                 }
                 catch (Exception ex)
@@ -249,7 +283,140 @@ namespace FireRakshak.FRMC.UpdateAgent
                     _logger.LogError(ex, "Error during update check cycle");
                 }
 
-                await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
+                await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
+            }
+        }
+
+        private void EnsureOtaStagingDirectory()
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(_options.OtaStagingPath))
+                    return;
+
+                Directory.CreateDirectory(_options.OtaStagingPath);
+                if (OperatingSystem.IsLinux())
+                {
+                    File.SetUnixFileMode(_options.OtaStagingPath,
+                        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                        UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
+                        UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Unable to initialize OTA staging directory {Path}", _options.OtaStagingPath);
+            }
+        }
+
+        private async Task CheckForOtaUpdatesAsync(CancellationToken stoppingToken)
+        {
+            if (string.IsNullOrWhiteSpace(_options.OtaStagingPath) || !Directory.Exists(_options.OtaStagingPath))
+                return;
+
+            string triggerPath = Path.Combine(_options.OtaStagingPath, "trigger.json");
+            if (!File.Exists(triggerPath))
+                return;
+
+            string? requestId = null;
+            string? packagePath = null;
+            string? fileName = null;
+
+            try
+            {
+                string triggerJson = await File.ReadAllTextAsync(triggerPath, stoppingToken);
+                using var doc = JsonDocument.Parse(triggerJson);
+                var root = doc.RootElement;
+
+                requestId = root.TryGetProperty("RequestId", out var reqProp) ? reqProp.GetString() : Guid.NewGuid().ToString("N");
+                fileName = root.TryGetProperty("FileName", out var fnProp) ? fnProp.GetString() : null;
+                string? stagedFile = root.TryGetProperty("StagedFile", out var sfProp) ? sfProp.GetString() : null;
+
+                // Consume trigger immediately so it cannot re-run on loop or restart
+                try { File.Delete(triggerPath); } catch { }
+
+                if (string.IsNullOrWhiteSpace(fileName) || string.IsNullOrWhiteSpace(stagedFile))
+                {
+                    await WriteOtaStatusAsync("Failed", "Invalid OTA trigger metadata.", 100, null, false, requestId);
+                    return;
+                }
+
+                packagePath = Path.Combine(_options.OtaStagingPath, Path.GetFileName(stagedFile));
+                if (!File.Exists(packagePath))
+                {
+                    await WriteOtaStatusAsync("Failed", $"Staged update file '{stagedFile}' not found.", 100, null, false, requestId);
+                    return;
+                }
+
+                bool isRegularMatch = fileName.Equals(_options.UpdateFileName, StringComparison.OrdinalIgnoreCase);
+                bool isForceMatch = fileName.Equals(_options.ForceUpdateFileName, StringComparison.OrdinalIgnoreCase);
+                if (!isRegularMatch && !isForceMatch)
+                {
+                    string err = $"Device ID mismatch: expected '{_options.UpdateFileName}' or '{_options.ForceUpdateFileName}', got '{fileName}'.";
+                    _logger.LogWarning("OTA Update rejected: {Error}", err);
+                    await LogCyberSecurityEventAsync(null, $"OTA Update rejected: {err}");
+                    await WriteOtaStatusAsync("Failed", err, 100, null, false, requestId);
+                    return;
+                }
+
+                _logger.LogInformation("OTA update trigger detected (RequestId={RequestId}, File={File}, Force={Force})",
+                    requestId, fileName, isForceMatch);
+
+                await LogCyberSecurityEventAsync(null, $"FRCM OTA update started (RequestId: {requestId}, Package: {fileName}, Force: {isForceMatch})");
+                _activeOtaRequestId = requestId;
+                _activeOtaTargetVersion = GetSoftwareVersionFromZip(packagePath, _options.ConfigFileName);
+
+                await PerformUpdateAsync(null, packagePath, isForceMatch, stoppingToken);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed processing OTA update trigger");
+                await WriteOtaStatusAsync("Failed", $"OTA trigger error: {ex.Message}", 100, null, false, requestId);
+            }
+            finally
+            {
+                _activeOtaRequestId = null;
+                _activeOtaTargetVersion = null;
+                if (!string.IsNullOrEmpty(packagePath))
+                {
+                    try { if (File.Exists(packagePath)) File.Delete(packagePath); } catch { }
+                }
+            }
+        }
+
+        private async Task WriteOtaStatusAsync(string state, string message, int? percentage, string? version, bool? success, string? requestId)
+        {
+            if (string.IsNullOrWhiteSpace(_options.OtaStatusPath))
+                return;
+
+            try
+            {
+                EnsureOtaStagingDirectory();
+                var payload = new
+                {
+                    RequestId = requestId ?? string.Empty,
+                    State = state,
+                    Message = message,
+                    Progress = percentage ?? 0,
+                    Version = version ?? string.Empty,
+                    Success = success,
+                    UpdatedAtUtc = DateTime.UtcNow.ToString("O")
+                };
+
+                string tmpPath = _options.OtaStatusPath + ".tmp";
+                string json = JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
+                await File.WriteAllTextAsync(tmpPath, json);
+                if (OperatingSystem.IsLinux())
+                {
+                    File.SetUnixFileMode(tmpPath,
+                        UnixFileMode.UserRead | UnixFileMode.UserWrite |
+                        UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+                }
+                File.Move(tmpPath, _options.OtaStatusPath, overwrite: true);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to write OTA status file {Path}", _options.OtaStatusPath);
             }
         }
 
@@ -449,17 +616,51 @@ namespace FireRakshak.FRMC.UpdateAgent
             }
         }
 
-        private async Task ReportProgressAsync(string drivePath, string status, int? percentage = null)
+        private async Task ReportProgressAsync(string? drivePath, string status, int? percentage = null)
         {
             string message = percentage.HasValue ? $"{status} - {percentage}%" : status;
             LogSession($"Update Progress: {message}");
+
+            if (!string.IsNullOrEmpty(_activeOtaRequestId))
+            {
+                bool? success = null;
+                string state = "InProgress";
+                if (status.StartsWith("Update Successful", StringComparison.OrdinalIgnoreCase))
+                {
+                    state = "Completed";
+                    success = true;
+                    percentage ??= 100;
+                }
+                else if (status.StartsWith("Update rejected", StringComparison.OrdinalIgnoreCase) ||
+                         status.StartsWith("Update Failed", StringComparison.OrdinalIgnoreCase) ||
+                         status.StartsWith("Rollback", StringComparison.OrdinalIgnoreCase) ||
+                         status.StartsWith("Critical Error", StringComparison.OrdinalIgnoreCase))
+                {
+                    bool isTerminalFailure =
+                        status.StartsWith("Update rejected", StringComparison.OrdinalIgnoreCase) ||
+                        status.StartsWith("Rollback Successful", StringComparison.OrdinalIgnoreCase) ||
+                        status.StartsWith("Rollback Failed", StringComparison.OrdinalIgnoreCase) ||
+                        status.StartsWith("Rollback Error", StringComparison.OrdinalIgnoreCase) ||
+                        status.StartsWith("Critical Error", StringComparison.OrdinalIgnoreCase);
+
+                    state = isTerminalFailure ? "Failed" : "InProgress";
+                    if (isTerminalFailure)
+                    {
+                        success = false;
+                        percentage = 100;
+                    }
+                }
+
+                await WriteOtaStatusAsync(state, status, percentage, _activeOtaTargetVersion, success, _activeOtaRequestId);
+            }
         }
 
-        private async Task PerformUpdateAsync(string drivePath, string packagePath, bool isForceUpdate, CancellationToken stoppingToken)
+        private async Task PerformUpdateAsync(string? drivePath, string packagePath, bool isForceUpdate, CancellationToken stoppingToken)
         {
             string backupDir = string.Empty;
+            string stageDir = Path.Combine(_options.TempPath, "stage");
             string tempZipPath = Path.Combine(_options.TempPath, Path.GetFileName(packagePath));
-            
+
             _sessionLogs.Clear();
             LogSession($"--- New Update Session Started (Force: {isForceUpdate}) ---");
 
@@ -467,14 +668,13 @@ namespace FireRakshak.FRMC.UpdateAgent
             {
                 await ReportProgressAsync(drivePath, "Update Started", 0);
 
-                // 1. Copy to IPC temp
+                // 1. Copy zip into volatile RAM (/dev/shm/frmc_update)
                 await ReportProgressAsync(drivePath, "Copying package to IPC", 5);
                 Directory.CreateDirectory(_options.TempPath);
                 File.Copy(packagePath, tempZipPath, true);
 
-                // 2. Validation & Version Check
+                // 2. Version Check
                 await ReportProgressAsync(drivePath, "Validating update package", 10);
-                
                 if (isForceUpdate)
                 {
                     _logger.LogInformation("Forced update detected. Skipping version verification.");
@@ -493,174 +693,68 @@ namespace FireRakshak.FRMC.UpdateAgent
                         _logger.LogWarning(msg);
                         await LogCyberSecurityEventAsync(drivePath, $"FRMC Health Status: {msg}");
                         await ReportProgressAsync(drivePath, msg);
-                        return; // Skip update
+                        return;
                     }
 
                     _logger.LogInformation("Version verification successful ({New} > {Current}). Proceeding with update.", newVersion, currentVersion);
                     await LogCyberSecurityEventAsync(drivePath, $"Version verification successful: {newVersion} > {currentVersion}");
                 }
 
-                // 3. Stop Main Service
+                // 3. Stage & Cryptographically Verify in volatile RAM BEFORE stopping frmc.service
+                await ReportProgressAsync(drivePath, "Verifying signature & encrypting package", 12);
+                await StageAndVerifyEncryptedPackageAsync(tempZipPath, stageDir, stoppingToken);
+                await LogCyberSecurityEventAsync(drivePath, "Package RSA signature verified and hardware AES-256 encrypted");
+
+                // 4. Stop Main Service
                 await ReportProgressAsync(drivePath, "Stopping service", 15);
-                await RunCommandAsync("systemctl", $"stop {_options.MainServiceName}");
+                await ControlMainServiceAsync("stop", true);
                 await LogCyberSecurityEventAsync(drivePath, "FRMC Health Status: FRMC stopped");
 
-                // 4. Backup Current Version
+                // 5. Backup Current Version
                 if (Directory.Exists(_options.InstallPath))
                 {
-                    // Clean up old backups to keep only the latest one
-                    if (Directory.Exists(_options.BackupPath))
-                    {
-                        foreach (var oldDir in Directory.GetDirectories(_options.BackupPath))
-                        {
-                            try
-                            {
-                                _logger.LogInformation("Removing old backup: {Path}", oldDir);
-                                Directory.Delete(oldDir, true);
-                            }
-                            catch (Exception ex)
-                            {
-                                _logger.LogWarning("Failed to remove old backup {Path}: {Message}", oldDir, ex.Message);
-                            }
-                        }
-                    }
+                    CleanupOldBackups();
 
                     string timestamp = DateTime.Now.ToString("yyyyMMddHHmmss");
                     backupDir = Path.Combine(_options.BackupPath, timestamp);
                     await ReportProgressAsync(drivePath, "Creating backup", 20);
-                    
+
                     Directory.CreateDirectory(_options.BackupPath);
-                    // Use -a to preserve attributes and ensure a clean recursive copy
-                    await RunCommandAsync("cp", $"-ra {_options.InstallPath} {backupDir}", true);
-                    
-                    // CRITICAL: Verify backup directory is not empty before proceeding to delete
+                    await RunProcessAsync("cp", new[] { "-ra", _options.InstallPath, backupDir }, true);
+
                     if (!Directory.Exists(backupDir) || !Directory.EnumerateFileSystemEntries(backupDir).Any())
                     {
                         throw new Exception($"Backup failed: Directory '{backupDir}' is empty or does not exist.");
                     }
 
                     _logger.LogInformation("Backup verified successfully at {Path}", backupDir);
-
-                    // CLEANING STEP: Remove old files to prevent DLL conflicts
-                    _logger.LogInformation("Cleaning installation directory: {Path}", _options.InstallPath);
-                    var dirInfo = new DirectoryInfo(_options.InstallPath);
-                    foreach (var file in dirInfo.GetFiles()) file.Delete();
-                    foreach (var dir in dirInfo.GetDirectories()) dir.Delete(true);
+                    CleanInstallDirForUpdate(_options.InstallPath);
                 }
 
-                // 5. Extract Package with Progress
-                await ReportProgressAsync(drivePath, "Extracting files", 25);
+                // 6. Deploy verified staged files into encrypted InstallPath (never touching license.*)
+                await ReportProgressAsync(drivePath, "Deploying verified package", 45);
                 Directory.CreateDirectory(_options.InstallPath);
-                
-                using (ZipArchive archive = ZipFile.OpenRead(tempZipPath))
-                {
-                    int totalFiles = archive.Entries.Count;
-                    if (totalFiles == 0) throw new Exception("Update package is empty.");
+                await DeployStagedFilesAsync(stageDir, backupDir);
+                await ReportProgressAsync(drivePath, "Deploying verified package", 80);
 
-                    int currentFile = 0;
-                    foreach (ZipArchiveEntry entry in archive.Entries)
-                    {
-                        string destinationPath = Path.GetFullPath(Path.Combine(_options.InstallPath, entry.FullName));
-                        
-                        if (!destinationPath.StartsWith(Path.GetFullPath(_options.InstallPath)))
-                            continue;
-
-                        if (entry.FullName.EndsWith("/") || entry.FullName.EndsWith("\\"))
-                        {
-                            Directory.CreateDirectory(destinationPath);
-                        }
-                        else
-                        {
-                            var parentDir = Path.GetDirectoryName(destinationPath);
-                            if (parentDir != null) Directory.CreateDirectory(parentDir);
-                            entry.ExtractToFile(destinationPath, true);
-                        }
-                        
-                        currentFile++;
-                        int progress = 25 + (currentFile * 55 / totalFiles); 
-                        if (currentFile % 5 == 0 || currentFile == totalFiles)
-                        {
-                            await ReportProgressAsync(drivePath, "Extracting files", progress);
-                        }
-                    }
-                }
-
-                // 5b. Verify Application Executable Exists
-                string hostExecPath = Path.Combine(_options.InstallPath, _options.HostExecutableName);
-                if (!File.Exists(hostExecPath))
-                {
-                    var filesInDir = Directory.EnumerateFileSystemEntries(_options.InstallPath).Select(Path.GetFileName).ToList();
-                    string foundList = string.Join(", ", filesInDir);
-                    throw new Exception($"Critical failure: Application executable '{_options.HostExecutableName}' missing after extraction. Files found in install dir: {foundList}");
-                }
-
-                // 5c. Restore Configuration from Backup
-                if (!string.IsNullOrEmpty(backupDir) && Directory.Exists(backupDir))
-                {
-                    // If backup was /opt/frmc/bin, backupDir is /opt/frmc/backup/ts
-                    // But 'cp -a /opt/frmc/bin /opt/frmc/backup/ts' creates /opt/frmc/backup/ts/bin 
-                    // if ts didn't exist? No, 'cp -a src dest' if dest doesn't exist makes dest a copy of src.
-                    // So backupDir contains the CONTENTS of InstallPath.
-                    
-                    string oldConfigPath = Path.Combine(backupDir, "appsettings.json");
-                    string newConfigPath = Path.Combine(_options.InstallPath, "appsettings.json");
-
-                    if (File.Exists(oldConfigPath))
-                    {
-                        _logger.LogInformation("Restoring configuration from backup...");
-                        try
-                        {
-                            if (File.Exists(newConfigPath))
-                            {
-                                var oldJsonStr = await File.ReadAllTextAsync(oldConfigPath);
-                                var newJsonStr = await File.ReadAllTextAsync(newConfigPath);
-
-                                var oldJson = JsonNode.Parse(oldJsonStr)?.AsObject();
-                                var newJson = JsonNode.Parse(newJsonStr)?.AsObject();
-
-                                if (oldJson != null && newJson != null)
-                                {
-                                    bool modified = false;
-                                    if (oldJson.TryGetPropertyValue("Dts", out var dtsNode)) { newJson["Dts"] = dtsNode?.DeepClone(); modified = true; }
-                                    if (oldJson.TryGetPropertyValue("RS232", out var rs232Node)) { newJson["RS232"] = rs232Node?.DeepClone(); modified = true; }
-
-                                    if (modified)
-                                    {
-                                        await File.WriteAllTextAsync(newConfigPath, newJson.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
-                                        _logger.LogInformation("Selectively restored configuration.");
-                                    }
-                                }
-                            }
-                            else
-                            {
-                                File.Copy(oldConfigPath, newConfigPath, true);
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            _logger.LogError(ex, "Failed to selectively restore configuration. Falling back to full copy.");
-                            File.Copy(oldConfigPath, newConfigPath, true);
-                        }
-                    }
-                }
-
-                // 6. Apply Permissions
+                // 7. Apply Permissions
                 await ReportProgressAsync(drivePath, "Setting permissions", 85);
                 await ApplyPermissionsAsync();
 
-                // 7. Restart Service
+                // 8. Restart Service
                 await ReportProgressAsync(drivePath, "Restarting service", 90);
-                await RunCommandAsync("systemctl", $"start {_options.MainServiceName}", true);
+                await ControlMainServiceAsync("start", true);
                 await LogCyberSecurityEventAsync(drivePath, "FRMC Health Status: FRMC running");
 
-                // 8. Run Built-In Tests (BIT)
+                // 9. Run Built-In Tests (BIT)
                 await ReportProgressAsync(drivePath, "Running Built-In Tests", 95);
                 bool bitSuccess = await RunBuiltInTestsAsync(drivePath, stoppingToken);
 
                 if (bitSuccess)
                 {
-                    await ReportProgressAsync(drivePath, "Update Successful");
                     string currentVersion = await GetSoftwareVersionAsync(Path.Combine(_options.InstallPath, _options.ConfigFileName));
+                    _activeOtaTargetVersion = currentVersion;
+                    await ReportProgressAsync(drivePath, "Update Successful", 100);
                     await LogCyberSecurityEventAsync(drivePath, $"FRMC Health Status: Update done (Version: {currentVersion})");
                 }
                 else
@@ -669,16 +763,13 @@ namespace FireRakshak.FRMC.UpdateAgent
                     await LogCyberSecurityEventAsync(drivePath, "FRMC Health Status: Update failed (BIT Failure)");
                     await RollbackAsync(drivePath, backupDir, stoppingToken);
                 }
-
-                // Cleanup temp
-                try { File.Delete(tempZipPath); } catch { }
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Firmware update FAILED: {Message}", ex.Message);
                 await ReportProgressAsync(drivePath, $"Update Failed: {ex.Message}");
                 await LogCyberSecurityEventAsync(drivePath, $"FRMC Health Status: Update failed ({ex.Message})");
-                
+
                 if (!string.IsNullOrEmpty(backupDir) && Directory.Exists(backupDir))
                 {
                     _logger.LogInformation("Attempting rollback due to exception during update...");
@@ -687,17 +778,259 @@ namespace FireRakshak.FRMC.UpdateAgent
                 else
                 {
                     _logger.LogWarning("No backup available for rollback. Attempting to start service anyway.");
-                    await RunCommandAsync("systemctl", $"start {_options.MainServiceName}");
+                    await ControlMainServiceAsync("start", false);
                     await LogCyberSecurityEventAsync(drivePath, "FRMC Health Status: FRMC running (Emergency Restart)");
+                    if (!string.IsNullOrEmpty(_activeOtaRequestId))
+                    {
+                        await WriteOtaStatusAsync("Failed", $"Update failed: {ex.Message}", 100, null, false, _activeOtaRequestId);
+                    }
                 }
             }
             finally
             {
+                SafeDeleteDirectory(stageDir);
+                try { if (File.Exists(tempZipPath)) File.Delete(tempZipPath); } catch { }
                 await DumpLogsAsync(drivePath);
             }
         }
 
-        private async Task RollbackAsync(string drivePath, string backupDir, CancellationToken stoppingToken)
+        private async Task StageAndVerifyEncryptedPackageAsync(string zipPath, string stageDir, CancellationToken stoppingToken)
+        {
+            SafeDeleteDirectory(stageDir);
+            Directory.CreateDirectory(stageDir);
+
+            string stageFullRoot = Path.GetFullPath(stageDir);
+            using (ZipArchive archive = ZipFile.OpenRead(zipPath))
+            {
+                if (archive.Entries.Count == 0)
+                    throw new Exception("Update package is empty.");
+
+                foreach (ZipArchiveEntry entry in archive.Entries)
+                {
+                    if (ShouldSkipPackageEntry(entry.FullName))
+                        continue;
+
+                    string destinationPath = Path.GetFullPath(Path.Combine(stageDir, entry.FullName));
+                    if (!destinationPath.StartsWith(stageFullRoot, StringComparison.Ordinal))
+                        continue;
+
+                    if (entry.FullName.EndsWith("/") || entry.FullName.EndsWith("\\"))
+                    {
+                        Directory.CreateDirectory(destinationPath);
+                    }
+                    else
+                    {
+                        var parentDir = Path.GetDirectoryName(destinationPath);
+                        if (parentDir != null) Directory.CreateDirectory(parentDir);
+                        entry.ExtractToFile(destinationPath, true);
+                    }
+                }
+            }
+
+            string sigPath = Path.Combine(stageDir, $"{_options.HostExecutableName}.sig");
+            string pkgPath = Path.Combine(stageDir, $"{_options.HostExecutableName}.pkg");
+            string encPath = Path.Combine(stageDir, $"{_options.HostExecutableName}.enc");
+            string ramPlainPath = Path.Combine(stageDir, _options.HostExecutableName);
+
+            if (!File.Exists(sigPath))
+                throw new InvalidOperationException($"Security failure: missing '{_options.HostExecutableName}.sig' in update package.");
+            if (!File.Exists(pkgPath) && !File.Exists(encPath))
+                throw new InvalidOperationException($"Security failure: missing '{_options.HostExecutableName}.pkg' (or '.enc') in update package.");
+            if (!File.Exists(_options.PublicKeyPath))
+                throw new FileNotFoundException($"Public verification key not found at {_options.PublicKeyPath}");
+
+            string boardKey = await DeriveBoardAesKeyAsync(stoppingToken);
+
+            try
+            {
+                // Decrypt strictly inside /dev/shm staging for RSA signature verification
+                if (File.Exists(pkgPath))
+                {
+                    await RunProcessAsync("openssl", new[]
+                    {
+                        "enc", "-d", "-aes-256-cbc", "-pbkdf2",
+                        "-in", pkgPath, "-out", ramPlainPath,
+                        "-pass", $"pass:{_options.PackageTransportKey}"
+                    }, true);
+                }
+                else
+                {
+                    await RunProcessAsync("openssl", new[]
+                    {
+                        "enc", "-d", "-aes-256-cbc", "-pbkdf2",
+                        "-in", encPath, "-out", ramPlainPath,
+                        "-pass", $"pass:{boardKey}"
+                    }, true);
+                }
+
+                // Verify RSA-2048 signature against company public key
+                await RunProcessAsync("openssl", new[]
+                {
+                    "dgst", "-sha256", "-verify", _options.PublicKeyPath,
+                    "-signature", sigPath, ramPlainPath
+                }, true);
+
+                // Re-encrypt with this board's hardware-bound CPU serial key if universal .pkg was supplied
+                if (File.Exists(pkgPath))
+                {
+                    await RunProcessAsync("openssl", new[]
+                    {
+                        "enc", "-aes-256-cbc", "-salt", "-pbkdf2",
+                        "-in", ramPlainPath, "-out", encPath,
+                        "-pass", $"pass:{boardKey}"
+                    }, true);
+                    File.Delete(pkgPath);
+                }
+            }
+            finally
+            {
+                try { if (File.Exists(ramPlainPath)) File.Delete(ramPlainPath); } catch { }
+            }
+        }
+
+        private bool ShouldSkipPackageEntry(string entryFullName)
+        {
+            string normalized = entryFullName.Replace('\\', '/').TrimStart('/');
+            if (string.IsNullOrWhiteSpace(normalized))
+                return true;
+
+            string fileName = Path.GetFileName(normalized);
+            if (string.Equals(fileName, _options.HostExecutableName, StringComparison.OrdinalIgnoreCase) ||
+                ExcludedPackageFiles.Contains(fileName) ||
+                fileName.EndsWith(".pdb", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            string firstSegment = normalized.Split('/')[0];
+            return firstSegment.Equals("AuditLogs", StringComparison.OrdinalIgnoreCase) ||
+                   firstSegment.Equals("EventHistory", StringComparison.OrdinalIgnoreCase) ||
+                   firstSegment.Equals("AlarmLogs", StringComparison.OrdinalIgnoreCase) ||
+                   firstSegment.Equals("Logs", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private async Task<string> DeriveBoardAesKeyAsync(CancellationToken stoppingToken)
+        {
+            string cpuInfo = await File.ReadAllTextAsync("/proc/cpuinfo", stoppingToken);
+            var match = Regex.Match(cpuInfo, @"^Serial\s*:\s*(\S+)", RegexOptions.Multiline);
+            if (!match.Success)
+                throw new InvalidOperationException("Failed to read Broadcom CPU serial from /proc/cpuinfo.");
+
+            string serial = match.Groups[1].Value.Trim();
+            byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes($"{serial}_{_options.EncryptionSalt}"));
+            return Convert.ToHexString(hash).ToLowerInvariant();
+        }
+
+        private void CleanupOldBackups()
+        {
+            if (!Directory.Exists(_options.BackupPath))
+                return;
+
+            foreach (var oldDir in Directory.GetDirectories(_options.BackupPath))
+            {
+                try
+                {
+                    _logger.LogInformation("Removing old backup: {Path}", oldDir);
+                    Directory.Delete(oldDir, true);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning("Failed to remove old backup {Path}: {Message}", oldDir, ex.Message);
+                }
+            }
+        }
+
+        private void CleanInstallDirForUpdate(string installPath)
+        {
+            _logger.LogInformation("Cleaning runtime binaries in {Path} (preserving license & configs)", installPath);
+            var dirInfo = new DirectoryInfo(installPath);
+            foreach (var file in dirInfo.GetFiles())
+            {
+                if (!PreservedRootFiles.Contains(file.Name))
+                    file.Delete();
+            }
+            foreach (var dir in dirInfo.GetDirectories())
+            {
+                if (!PreservedRootDirs.Contains(dir.Name))
+                    dir.Delete(true);
+            }
+        }
+
+        private async Task DeployStagedFilesAsync(string stageDir, string backupDir)
+        {
+            // Copy directories (e.g. Config, Scripts) while keeping existing Config files if absent in package
+            foreach (var subDir in Directory.GetDirectories(stageDir, "*", SearchOption.AllDirectories))
+            {
+                string rel = Path.GetRelativePath(stageDir, subDir);
+                Directory.CreateDirectory(Path.Combine(_options.InstallPath, rel));
+            }
+
+            foreach (var srcFile in Directory.GetFiles(stageDir, "*", SearchOption.AllDirectories))
+            {
+                string rel = Path.GetRelativePath(stageDir, srcFile);
+                if (string.Equals(rel, "appsettings.json", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                string destFile = Path.Combine(_options.InstallPath, rel);
+                var destParent = Path.GetDirectoryName(destFile);
+                if (destParent != null) Directory.CreateDirectory(destParent);
+                File.Copy(srcFile, destFile, true);
+            }
+
+            // Merge or preserve appsettings.json safely (never revert /dev/ttyUSB0 to COM*)
+            string stagedAppSettings = Path.Combine(stageDir, "appsettings.json");
+            string targetAppSettings = Path.Combine(_options.InstallPath, "appsettings.json");
+            string backupAppSettings = string.IsNullOrEmpty(backupDir) ? string.Empty : Path.Combine(backupDir, "appsettings.json");
+
+            if (File.Exists(stagedAppSettings))
+            {
+                if (File.Exists(backupAppSettings))
+                {
+                    await MergeAppSettingsAsync(backupAppSettings, stagedAppSettings, targetAppSettings);
+                }
+                else
+                {
+                    File.Copy(stagedAppSettings, targetAppSettings, true);
+                }
+            }
+
+            if (File.Exists(targetAppSettings))
+            {
+                string content = await File.ReadAllTextAsync(targetAppSettings);
+                string normalized = Regex.Replace(
+                    content,
+                    @"""PortName""\s*:\s*""COM[^""]*""",
+                    @"""PortName"": ""/dev/ttyUSB0""",
+                    RegexOptions.IgnoreCase);
+                if (!string.Equals(content, normalized, StringComparison.Ordinal))
+                    await File.WriteAllTextAsync(targetAppSettings, normalized);
+            }
+        }
+
+        private async Task MergeAppSettingsAsync(string oldConfigPath, string newConfigPath, string destConfigPath)
+        {
+            try
+            {
+                var oldJson = JsonNode.Parse(await File.ReadAllTextAsync(oldConfigPath))?.AsObject();
+                var newJson = JsonNode.Parse(await File.ReadAllTextAsync(newConfigPath))?.AsObject();
+
+                if (oldJson != null && newJson != null)
+                {
+                    if (oldJson.TryGetPropertyValue("Dts", out var dtsNode)) newJson["Dts"] = dtsNode?.DeepClone();
+                    if (oldJson.TryGetPropertyValue("RS232", out var rs232Node)) newJson["RS232"] = rs232Node?.DeepClone();
+                    await File.WriteAllTextAsync(destConfigPath, newJson.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+                    _logger.LogInformation("Selectively merged Dts/RS232 configuration into updated appsettings.json.");
+                    return;
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to merge appsettings.json; preserving backup copy.");
+            }
+            File.Copy(oldConfigPath, destConfigPath, true);
+        }
+
+        private async Task RollbackAsync(string? drivePath, string backupDir, CancellationToken stoppingToken)
         {
             try
             {
@@ -711,12 +1044,10 @@ namespace FireRakshak.FRMC.UpdateAgent
                     return;
                 }
 
-                // 1. Stop Service
-                await RunCommandAsync("systemctl", $"stop {_options.MainServiceName}");
+                await ControlMainServiceAsync("stop", false);
                 string currentVersion = await GetSoftwareVersionAsync(Path.Combine(_options.InstallPath, _options.ConfigFileName));
                 await LogCyberSecurityEventAsync(drivePath, $"FRMC Health Status: FRMC stopped (Rollback from Version: {currentVersion})");
 
-                // 2. Clean Install Path
                 _logger.LogInformation("Cleaning installation directory for rollback: {Path}", _options.InstallPath);
                 if (Directory.Exists(_options.InstallPath))
                 {
@@ -729,21 +1060,16 @@ namespace FireRakshak.FRMC.UpdateAgent
                     Directory.CreateDirectory(_options.InstallPath);
                 }
 
-                // 3. Copy files from backup
                 await ReportProgressAsync(drivePath, "Restoring from backup", 50);
-                // Since 'cp -ra src dest' was used, backupDir contains the contents of InstallPath
-                await RunCommandAsync("cp", $"-ra {backupDir}/. {_options.InstallPath}", true);
+                await RunProcessAsync("cp", new[] { "-ra", $"{backupDir}/.", _options.InstallPath }, true);
 
-                // 4. Apply Permissions
                 await ApplyPermissionsAsync();
 
-                // 5. Restart Service
                 await ReportProgressAsync(drivePath, "Restarting original service", 90);
-                await RunCommandAsync("systemctl", $"start {_options.MainServiceName}", true);
+                await ControlMainServiceAsync("start", true);
                 string restoredVersion = await GetSoftwareVersionAsync(Path.Combine(_options.InstallPath, _options.ConfigFileName));
                 await LogCyberSecurityEventAsync(drivePath, $"FRMC Health Status: FRMC running (Rollback from {currentVersion} to {restoredVersion})");
 
-                // 6. Verify Rollback
                 bool rollbackBitSuccess = await RunBuiltInTestsAsync(drivePath, stoppingToken);
                 if (rollbackBitSuccess)
                 {
@@ -766,85 +1092,127 @@ namespace FireRakshak.FRMC.UpdateAgent
         private async Task ApplyPermissionsAsync()
         {
             _logger.LogInformation("Applying permissions to {Path}", _options.InstallPath);
-            await RunCommandAsync("chmod", $"+x {_options.InstallPath}/{_options.HostExecutableName}", true);
-            await RunCommandAsync("chown", $"-R {_options.AppUser}:{_options.AppUser} {_options.InstallPath}", true);
-            await RunCommandAsync("setcap", $"cap_net_bind_service=+ep {_options.InstallPath}/{_options.HostExecutableName}", true);
+            await RunProcessAsync("chmod", new[] { "755", _options.InstallPath }, false);
+
+            string scriptsDir = Path.Combine(_options.InstallPath, "Scripts");
+            if (Directory.Exists(scriptsDir))
+            {
+                foreach (var script in Directory.GetFiles(scriptsDir, "*.sh"))
+                {
+                    await NormalizeUnixLineEndingsAsync(script);
+                    await RunProcessAsync("chmod", new[] { "+x", script }, false);
+                }
+            }
+
+            if (OperatingSystem.IsLinux() && Environment.UserName == "root")
+            {
+                await RunProcessAsync("chown", new[] { "-R", $"{_options.AppUser}:{_options.AppUser}", _options.InstallPath }, false);
+            }
         }
 
-        private async Task<bool> RunBuiltInTestsAsync(string drivePath, CancellationToken stoppingToken)
+        private async Task NormalizeUnixLineEndingsAsync(string filePath)
+        {
+            try
+            {
+                string raw = await File.ReadAllTextAsync(filePath);
+                string clean = raw.Replace("\r\n", "\n").Replace("\r", "");
+                if (!string.Equals(raw, clean, StringComparison.Ordinal))
+                {
+                    await File.WriteAllTextAsync(filePath, clean, new UTF8Encoding(false));
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to normalize line endings for {Script}", filePath);
+            }
+        }
+
+        private Task ControlMainServiceAsync(string action, bool throwOnError)
+        {
+            if (OperatingSystem.IsLinux() && Environment.UserName != "root")
+                return RunProcessAsync("sudo", new[] { "-n", "systemctl", action, _options.MainServiceName }, throwOnError);
+
+            return RunProcessAsync("systemctl", new[] { action, _options.MainServiceName }, throwOnError);
+        }
+
+        private static void SafeDeleteDirectory(string path)
+        {
+            try
+            {
+                if (Directory.Exists(path))
+                    Directory.Delete(path, true);
+            }
+            catch { }
+        }
+
+        private async Task<bool> RunBuiltInTestsAsync(string? drivePath, CancellationToken stoppingToken)
         {
             _logger.LogInformation("Waiting for service to stabilize (15s)...");
             await Task.Delay(15000, stoppingToken);
 
-            // Test 1: Service Active
             bool isActive = await CheckServiceActiveAsync(_options.MainServiceName);
             if (!isActive)
             {
                 _logger.LogWarning("BIT: Service {ServiceName} is NOT active after restart", _options.MainServiceName);
                 return false;
             }
-            else
-            {
-                _logger.LogInformation("BIT: Service is active.");
-                return true;
-            }
+
+            _logger.LogInformation("BIT: Service is active.");
+            return true;
         }
 
         private async Task<bool> CheckServiceActiveAsync(string serviceName)
         {
             try
             {
-                var psi = new ProcessStartInfo
-                {
-                    FileName = "systemctl",
-                    Arguments = $"is-active {serviceName}",
-                    RedirectStandardOutput = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-
-                using var process = Process.Start(psi);
-                if (process == null) return false;
-                
-                string output = await process.StandardOutput.ReadToEndAsync();
-                await process.WaitForExitAsync();
-                
-                return output.Trim() == "active";
+                var (exitCode, output, _) = await RunProcessWithOutputAsync("systemctl", new[] { "is-active", serviceName });
+                return exitCode == 0 && output.Trim() == "active";
             }
             catch { return false; }
         }
 
-        private async Task RunCommandAsync(string command, string arguments, bool throwOnError = false)
+        private async Task RunProcessAsync(string command, IEnumerable<string> args, bool throwOnError = false)
+        {
+            var (_, _, _) = await RunProcessWithOutputAsync(command, args, throwOnError);
+        }
+
+        private async Task<(int ExitCode, string StdOut, string StdErr)> RunProcessWithOutputAsync(string command, IEnumerable<string> args, bool throwOnError = false)
         {
             try
             {
                 var psi = new ProcessStartInfo
                 {
                     FileName = command,
-                    Arguments = arguments,
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
                     UseShellExecute = false,
                     CreateNoWindow = true
                 };
+                foreach (var arg in args)
+                    psi.ArgumentList.Add(arg);
 
                 using var process = Process.Start(psi);
-                if (process == null) throw new Exception($"Failed to start process: {command}");
+                if (process == null)
+                    throw new Exception($"Failed to start process: {command}");
 
+                string stdout = await process.StandardOutput.ReadToEndAsync();
+                string stderr = await process.StandardError.ReadToEndAsync();
                 await process.WaitForExitAsync();
-                
+
                 if (process.ExitCode != 0)
                 {
-                    string error = await process.StandardError.ReadToEndAsync();
-                    string msg = $"Command '{command} {arguments}' exited with code {process.ExitCode}: {error}";
+                    string msg = $"Command '{command} {string.Join(" ", args)}' exited with code {process.ExitCode}: {stderr}";
                     _logger.LogWarning(msg);
                     if (throwOnError) throw new Exception(msg);
                 }
+
+                return (process.ExitCode, stdout, stderr);
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Error running command {Command}", command);
                 if (throwOnError) throw;
+                return (-1, string.Empty, ex.Message);
             }
         }
 

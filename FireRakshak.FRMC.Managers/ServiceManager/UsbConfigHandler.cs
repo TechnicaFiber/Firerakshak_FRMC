@@ -56,8 +56,35 @@ namespace FireRakshak.FRMC.Managers.ServiceManager
 
         private static string? GetConfigPath(ILogger? logger = null)
         {
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+            {
+                string[] linuxCandidates =
+                {
+                    "/data/update_agent/appsettings.json",
+                    "/opt/update_agent/appsettings.json"
+                };
+
+                foreach (var candidate in linuxCandidates)
+                {
+                    if (File.Exists(candidate))
+                    {
+                        try
+                        {
+                            if (File.ReadAllText(candidate).Contains("UpdateOptions"))
+                            {
+                                return candidate;
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            logger?.LogWarning(ex, "Unable to read candidate UpdateAgent config at {Path}", candidate);
+                        }
+                    }
+                }
+            }
+
             string baseDir = AppDomain.CurrentDomain.BaseDirectory;
-            string[] agentFolders = { "FireRakshak.FRMC.UpdateAgent", "update-agent", "UpdateAgent" };
+            string[] agentFolders = { "FireRakshak.FRMC.UpdateAgent", "update_agent", "update-agent", "UpdateAgent" };
             
             string? currentSearchDir = baseDir;
             for (int i = 0; i < 6; i++)
@@ -80,8 +107,57 @@ namespace FireRakshak.FRMC.Managers.ServiceManager
             }
 
             string binPath = Path.Combine(baseDir, "appsettings.json");
-            if (File.Exists(binPath) && File.ReadAllText(binPath).Contains("UpdateOptions")) return binPath;
+            try
+            {
+                if (File.Exists(binPath) && File.ReadAllText(binPath).Contains("UpdateOptions")) return binPath;
+            }
+            catch { }
             return null;
+        }
+
+        private static async Task RestartUpdateAgentAsync(ILogger logger)
+        {
+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+                return;
+
+            string serviceName = File.Exists("/etc/systemd/system/update_agent.service")
+                ? "update_agent.service"
+                : "firerakshak-update.service";
+
+            try
+            {
+                var psi = new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "sudo",
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                psi.ArgumentList.Add("-n");
+                psi.ArgumentList.Add("systemctl");
+                psi.ArgumentList.Add("restart");
+                psi.ArgumentList.Add(serviceName);
+
+                using var process = System.Diagnostics.Process.Start(psi);
+                if (process != null)
+                {
+                    await process.WaitForExitAsync();
+                    if (process.ExitCode != 0)
+                    {
+                        string err = await process.StandardError.ReadToEndAsync();
+                        logger.LogWarning("Restarting {Service} returned exit code {Code}: {Err}", serviceName, process.ExitCode, err.Trim());
+                    }
+                    else
+                    {
+                        logger.LogInformation("Restarted {Service} after USB config update.", serviceName);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Failed to restart {Service} after USB config update.", serviceName);
+            }
         }
 
         private static async Task HandleDeleteAsync(WebSocketMessage message, WebSocket webSocket, Func<WebSocket, WebSocketMessage, CancellationToken, Task> sendResponse, ILogger logger, CancellationToken ct)
@@ -117,10 +193,7 @@ namespace FireRakshak.FRMC.Managers.ServiceManager
                             await File.WriteAllTextAsync(configPath, jsonDoc!.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
                             logger.LogInformation("Successfully removed {Id} and saved to {Path}", idToRemove, configPath);
 
-                            if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
-                            {
-                                try { System.Diagnostics.Process.Start("systemctl", "restart firerakshak-update.service"); } catch { }
-                            }
+                            await RestartUpdateAgentAsync(logger);
 
                             await sendResponse(webSocket, new WebSocketMessage(ResponseType, JsonSerializer.SerializeToElement(new { Success = true, SubCommand = "Delete" })), ct);
                             return;
@@ -167,10 +240,7 @@ namespace FireRakshak.FRMC.Managers.ServiceManager
                     await File.WriteAllTextAsync(configPath, jsonDoc!.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
                     logger.LogInformation("Successfully saved {Count} IDs to {Path}", newIds.Count, configPath);
 
-                    if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
-                    {
-                        try { System.Diagnostics.Process.Start("systemctl", "restart firerakshak-update.service"); } catch { }
-                    }
+                    await RestartUpdateAgentAsync(logger);
 
                     await sendResponse(webSocket, new WebSocketMessage(ResponseType, JsonSerializer.SerializeToElement(new { Success = true, SubCommand = "Save" })), ct);
                 }

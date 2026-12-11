@@ -111,21 +111,33 @@ function set_ip() {
     local cidr=$3
     local gateway=$4
 
-    echo "Configuring persistent IP for $iface"
+    # eth0 serves DHCP to directly connected PCs via NetworkManager shared mode; other LAN interfaces stay manual.
+    local ipv4_method="manual"
+    if [ "$iface" = "eth0" ]; then
+        ipv4_method="shared"
+    fi
+
+    echo "Configuring persistent IP ($ipv4_method) for $iface"
+
+    # Delete existing profiles cleanly by UUID (handles names with spaces like "Wired connection 1")
+    while IFS= read -r uuid; do
+        [ -n "$uuid" ] && nmcli connection delete uuid "$uuid" >/dev/null 2>&1 || true
+    done <<< "$(nmcli -t -f UUID,DEVICE connection show 2>/dev/null | awk -F: -v ifc="$iface" '$2 == ifc {print $1}')"
+
+    conn="frcm-$iface"
+    nmcli connection delete "$conn" >/dev/null 2>&1 || true
+
+    # For shared (DHCP server) interfaces like eth0, bounce the physical link briefly
+    # so directly connected Windows PCs detect link loss and immediately renew DHCP on the new subnet.
+    if [ "$ipv4_method" = "shared" ]; then
+        nmcli device disconnect "$iface" >/dev/null 2>&1 || true
+        ip link set "$iface" down >/dev/null 2>&1 || true
+        sleep 3
+    fi
 
     ip link set "$iface" up
 
     nmcli device set "$iface" managed yes >/dev/null 2>&1
-
-    old_conns=$(nmcli -t -f NAME,DEVICE connection show \
-        | grep ":$iface$" \
-        | cut -d: -f1)
-
-    for c in $old_conns; do
-        nmcli connection delete "$c" >/dev/null 2>&1
-    done
-
-    conn="frcm-$iface"
 
     nmcli connection add \
         type ethernet \
@@ -134,19 +146,24 @@ function set_ip() {
         autoconnect yes >/dev/null 2>&1
 
     nmcli connection modify "$conn" \
-        ipv4.method manual \
+        ipv4.method "$ipv4_method" \
         ipv4.addresses "$ip/$cidr" \
         connection.autoconnect yes \
         connection.autoconnect-priority 100 \
         ipv4.may-fail no \
         ipv6.method ignore
 
-    if [ -n "$gateway" ] &&
+    if [ "$ipv4_method" = "manual" ] &&
+       [ -n "$gateway" ] &&
        [ "$gateway" != "N/A" ]; then
 
         nmcli connection modify \
             "$conn" \
             ipv4.gateway "$gateway"
+    fi
+
+    if [ "$ipv4_method" = "shared" ]; then
+        sleep 1
     fi
 
     nmcli connection up "$conn" >/dev/null 2>&1
@@ -157,6 +174,7 @@ cat <<EOF > "$IP_CONFIG_DIR/$iface.conf"
 IP=$ip
 CIDR=$cidr
 GATEWAY=$gateway
+METHOD=$ipv4_method
 PROFILE=$conn
 EOF
 
