@@ -362,12 +362,6 @@ MigrationBackup/
 # Fody - auto-generated XML schema
 FodyWeavers.xsdFirerakshak.FRMC/
 Firerakshak.FRMC/
-**/AuditLogs/
-**/EventHistory/
+
 **/binRelease*/
 **/publish*/
-**/Config/
-**/appsettings*.json
-**/config.json
-**/ethconfig.json
-**/users.json

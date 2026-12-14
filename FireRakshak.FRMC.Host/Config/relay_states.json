@@ -1,0 +1,338 @@
+[
+  {
+    "RelayId": 1,
+    "IsOn": true,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.2896383Z",
+    "LastChangedBy": "System-Startup"
+  },
+  {
+    "RelayId": 2,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T12:04:53.4723015Z",
+    "LastChangedBy": "System-Health-OK"
+  },
+  {
+    "RelayId": 3,
+    "IsOn": true,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T12:00:06.782919Z",
+    "LastChangedBy": "System-Alarm-Active"
+  },
+  {
+    "RelayId": 4,
+    "IsOn": true,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T12:00:45.6097167Z",
+    "LastChangedBy": "System"
+  },
+  {
+    "RelayId": 5,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:14.960742Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 6,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:14.9645909Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 7,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:14.9691751Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 8,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:14.9735226Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 9,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:14.9765992Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 10,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:14.9806613Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 11,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:14.986597Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 12,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:14.9902661Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 13,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:14.9934486Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 14,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:14.9980096Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 15,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.0020012Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 16,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.0059662Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 17,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.00931Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 18,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.0143969Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 19,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.0188111Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 20,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.022516Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 21,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.025851Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 22,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.0297531Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 23,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.0334474Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 24,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.0368419Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 25,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.0407139Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 26,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.0496186Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 27,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.0535509Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 28,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.057071Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 29,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.0623718Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 30,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.0662425Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 31,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.0700508Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 32,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.0747943Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 33,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.0791153Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 34,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.0831235Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 35,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.0862715Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 36,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.0905521Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 37,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.0947421Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 38,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.0986331Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 39,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.1018034Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 40,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.1066938Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 41,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.1104892Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 42,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.1144774Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 43,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.1177054Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 44,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.1314111Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 45,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.1414778Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 46,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.1509751Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 47,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.1710259Z",
+    "LastChangedBy": "System-Startup-Clear"
+  },
+  {
+    "RelayId": 48,
+    "IsOn": false,
+    "ControlSource": 0,
+    "LastStateChange": "2026-11-26T11:59:15.1795434Z",
+    "LastChangedBy": "System-Startup-Clear"
+  }
+]
