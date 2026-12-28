@@ -181,7 +181,7 @@ namespace FireRakshak.FRMC.Host
 
                 _serverCertificate = string.IsNullOrEmpty(_frmcConfig.CertificatePassword)
                     ? new X509Certificate2(_frmcConfig.CertificatePath)
-                    : new X509Certificate2(_frmcConfig.CertificatePath, _frmcConfig.CertificatePassword);
+                    : new X509Certificate2(_frmcConfig.CertificatePath, _frmcConfig.CertificatePassword, X509KeyStorageFlags.UserKeySet);
 
                 _logger.LogInformation("Successfully loaded SSL/TLS certificate from {Path}", _frmcConfig.CertificatePath);
             }

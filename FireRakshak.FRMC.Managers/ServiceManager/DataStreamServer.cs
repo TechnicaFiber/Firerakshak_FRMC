@@ -110,7 +110,7 @@ public class DataStreamServer : IDataStreamServer
                 }
                 else
                 {
-                    _serverCertificate = new X509Certificate2(_frmcConfig.CertificatePath, _frmcConfig.CertificatePassword);
+                    _serverCertificate = new X509Certificate2(_frmcConfig.CertificatePath, _frmcConfig.CertificatePassword, X509KeyStorageFlags.UserKeySet);
                 }
 
                 _logger.LogInformation("Successfully loaded SSL/TLS certificate from {Path}", _frmcConfig.CertificatePath);
